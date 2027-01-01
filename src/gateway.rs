@@ -753,6 +753,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             Ok(
                 json!({"engine":selected_engine,"trial":trial,"running":live,"version":version(mode).await,"pinned_version":pinned,
                 "traefik_routes":selected_engine==Engine::Traefik,"dashboard":selected_engine==Engine::Traefik && crate::dashboard::enabled(root)?,
+                "route_domains":bindings::route_domains(&all),
                 "routes":bindings::describe(&all),"sites":regular,"conflicts":conflicts.iter().map(Text::to_string).collect::<Vec<_>>(),"conflicts_labels":conflicts,
                 "local_ca":tls::authority(root).is_ok(),"warning":warning,"labels":{"warning":warning.map(Msg::presentation)},"pending":pending,"time":crate::now()}),
             )

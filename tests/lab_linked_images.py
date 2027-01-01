@@ -27,8 +27,10 @@ def image(server, base, marker, version):
     if marker.startswith("app-"):
         command = (f"/bin/busybox mkdir -p /tmp/site; echo {marker} >/tmp/site/index.html; "
                    "echo ok >/tmp/site/health; " + stoppable("/bin/busybox httpd -f -p 80 -h /tmp/site"))
-    config["config"] = {"Cmd": ["/bin/sh", "-ec", command],
-                        "Labels": {"test.release": marker, VERSION: version}}
+    labels = {"test.release": marker}
+    if version is not None:
+        labels[VERSION] = version
+    config["config"] = {"Cmd": ["/bin/sh", "-ec", command], "Labels": labels}
     blob = json.dumps(config).encode()
     server.blobs[digest(blob)] = blob
     manifest["config"].update(digest=digest(blob), size=len(blob))
@@ -101,16 +103,17 @@ def run(panel, server, images):
         mutate(panel, "template-apply", **approval(missing), expected=400)
         assert running(panel, key, OLD, original) == before
 
-        # Both registry tags now exist, but the pulled runner reports the old version.
-        bad = image(server, images["A"], "runner-mismatch", OLD)
-        groups["runner"][NEW] = bad
-        mismatch = panel.node("template-plan", request)
-        assert mismatch["changed"] and not mismatch["blocked"]
-        refused = mutate(panel, "template-apply", **approval(mismatch), expected=400)
-        assert refused["presentation"]["key"] == "server.recipe_update.linked_tag", refused.get("error")
-        assert root("docker", "image", "inspect", "-f", '{{index .Config.Labels "test.release"}}',
-                    HOST + "/runner@" + digest(bad)) == "runner-mismatch"
-        assert running(panel, key, OLD, original) == before
+        # A shared tag alone cannot prove the identity of the pulled runner.
+        for marker, version in (("runner-mismatch", OLD), ("runner-unverified", None)):
+            bad = image(server, images["A"], marker, version)
+            groups["runner"][NEW] = bad
+            mismatch = panel.node("template-plan", request)
+            assert mismatch["changed"] and not mismatch["blocked"]
+            refused = mutate(panel, "template-apply", **approval(mismatch), expected=400)
+            assert refused["presentation"]["key"] == "server.recipe_update.linked_tag", refused.get("error")
+            assert root("docker", "image", "inspect", "-f", '{{index .Config.Labels "test.release"}}',
+                        HOST + "/runner@" + digest(bad)) == marker
+            assert running(panel, key, OLD, original) == before
 
         groups["runner"][NEW] = image(server, images["A"], "runner-" + NEW, NEW)
         assert panel.node("template-plan", {"id": key})["tag_offers"]["tag"] == NEW
@@ -128,7 +131,7 @@ def run(panel, server, images):
         release, after = running(panel, key, NEW, expected)
         assert release == result["release"] and release != before[0]
         assert after["db"]["image"] == before[1]["db"]["image"]
-        print("ok  AC5 missing and mismatched runner left all services untouched. "
+        print("ok  AC5 missing, mismatched and unverified runners left all services untouched. "
               "Matching pair switched with the original db image.")
     finally:
         try:

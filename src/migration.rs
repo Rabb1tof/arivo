@@ -246,6 +246,12 @@ impl Placements {
         if source.image_tag.is_some() {
             ensure!(target.transfer_v3, crate::fleet::IMAGE_TAG_UPGRADE);
         }
+        if source.builtin_revision.is_some() {
+            ensure!(
+                target.transfer_v3,
+                crate::language::Msg("server.backup.template")
+            );
+        }
         if source.requires_v2() {
             ensure!(target.transfer_v2, Tunnel::TRANSFER_UPGRADE);
         }

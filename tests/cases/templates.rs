@@ -123,6 +123,14 @@ fn apps_wait_for_postgres_tcp_not_the_temporary_first_boot_socket() -> Result<()
         );
         let probe = services[db]["healthcheck"]["test"].as_array().unwrap();
         assert_eq!(&probe[1..4], ["pg_isready", "-h", "127.0.0.1"]);
+        // The Immich PostgreSQL 19 image stores its cluster under 19/docker.
+        // PostgreSQL 17 declares a separate VOLUME at the data subdirectory.
+        let mount = if id == "immich" {
+            "database:/var/lib/postgresql"
+        } else {
+            "database:/var/lib/postgresql/data"
+        };
+        assert_eq!(services[db]["volumes"], json!([mount]));
     }
     Ok(())
 }

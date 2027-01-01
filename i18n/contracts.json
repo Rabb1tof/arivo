@@ -1,4 +1,10 @@
 {
+  "server.installer.reinstall_tag": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Original image tag recorded when retaining a template's data volumes."
+  },
   "server.node_routes.save": {
     "args": {
       "target": "text"

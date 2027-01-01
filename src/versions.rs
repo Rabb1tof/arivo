@@ -137,7 +137,7 @@ impl Image {
             || running["RepoDigests"]
                 .as_array()
                 .is_some_and(|d| !d.is_empty());
-        if local_only || !pulled || image.ends_with(":local") {
+        if local_only || !pulled || (!from_registry && image.ends_with(":local")) {
             row.source = if local.is_some() { "local" } else { "unknown" };
             return Ok(row);
         }
@@ -271,9 +271,28 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                     .is_some_and(|s| s.keys().eq(services.keys())),
                 crate::language::Msg("server.apps.composition")
             );
+            // A private release tag is also mutable. Match template-plan and
+            // compare the registry with the immutable IDs of this deployment.
+            let installed = if cfg.template.is_empty() {
+                None
+            } else {
+                let ids = crate::template_update::saved_images(root, item)?;
+                ensure!(
+                    ids.keys().eq(services.keys()),
+                    Msg("server.apps.compare_images")
+                );
+                if item.runtime.running && !item.runtime.publication_pending {
+                    crate::containers::verify_template_images(item, &ids).await?;
+                }
+                Some(ids)
+            };
             for (name, service) in services {
-                let pin = field(&saved["services"][name], "image");
-                let current = inspect("image", pin).await?;
+                let current = if let Some(ids) = &installed {
+                    ids[name].clone()
+                } else {
+                    let pin = field(&saved["services"][name], "image");
+                    field(&inspect("image", pin).await?, "Id").to_owned()
+                };
                 let local_only = matches!(plan.pull.get(name), Some(crate::compose::Pull::Never));
                 let manifest = item
                     .runtime
@@ -281,13 +300,11 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                     .get(name)
                     .filter(|_| !local_only);
                 if !cfg.template.is_empty() && !crate::template_tags::coupled(&cfg.template, name) {
-                    let id = field(&current, "Id");
-                    ensure!(image_id(id), Msg("server.apps.compare_images"));
                     items.push(Image {
                         name: name.clone(),
                         image: field(service, "image").into(),
-                        current: id.into(),
-                        latest: id.into(),
+                        current: current.clone(),
+                        latest: current,
                         source: "fixed",
                         available: false,
                         config: String::new(),
@@ -298,7 +315,7 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                     Image::with_access(
                         name,
                         field(service, "image"),
-                        field(&current, "Id"),
+                        &current,
                         manifest.map_or("", String::as_str),
                         local_only,
                         manifest.is_some() || !cfg.template.is_empty() && !local_only,

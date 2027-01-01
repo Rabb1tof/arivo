@@ -74,12 +74,18 @@ pub(super) async fn serve(
                     source["image_tag"]=json!("latest");
                 }
             }
+            if data["target"]=="shop:immich" {
+                source["template"]=json!("immich");
+                source["service"]=json!("app");
+                source["images"]=json!({"app":source["images"]["web"]});
+                source["builtin_revision"]=json!(crate::util::digest(crate::templates::source("immich")?));
+            }
             answer(&mut sock,source).await
         }
         "destination"|"warm"=>answer(&mut sock,json!({"arch":std::env::consts::ARCH,"docker":"27.0.0",
             "compose":"2.30.0","restic":"0.16.4","free":9876543210u64,"required":333333333,"bind":10081,
-            "transfer_v2":data.get("image_tag").is_some() || data["long_exports"]==true && !c.old_executor.load(O::SeqCst),
-            "transfer_v3":data.get("image_tag").is_some() && !c.old_executor.load(O::SeqCst),
+            "transfer_v2":data.get("image_tag").is_some() || data.get("builtin_revision").is_some() || data["long_exports"]==true && !c.old_executor.load(O::SeqCst),
+            "transfer_v3":(data.get("image_tag").is_some() || data.get("builtin_revision").is_some()) && !c.old_executor.load(O::SeqCst),
             "proxy":"none","missing":0,"protected":true})).await,
         "export"=>{
             c.started.fetch_add(1,O::SeqCst);
@@ -152,6 +158,7 @@ async fn invoke(c: &Cluster, store: &Placements, op: &str, data: Value) -> Resul
         !encoded.contains("do-not-persist")
             && !encoded.contains("registry_manifests")
             && !encoded.contains("image_tag")
+            && !encoded.contains("builtin_revision")
             && !encoded.contains("long_exports")
             && !encoded.contains("archive_hash")
             && !encoded.contains("stamp")
@@ -270,7 +277,8 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
 }
 
 #[tokio::test]
-async fn tagged_transfers_recheck_both_live_protocols_and_executors_before_pausing() -> Result<()> {
+async fn template_transfers_recheck_both_live_protocols_and_executors_before_pausing() -> Result<()>
+{
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
     let review = json!({"source":c.first.id,"node":c.second.id,"instance":"shop:prod",
@@ -288,6 +296,18 @@ async fn tagged_transfers_recheck_both_live_protocols_and_executors_before_pausi
     upgrade(review_now().await.unwrap_err());
     to.old_executor.store(false, O::SeqCst);
     let plan = review_now().await?;
+    let mut immich = review.clone();
+    immich["as_instance"] = json!("immich");
+    to.old_executor.store(true, O::SeqCst);
+    let denied = invoke(&c, &store, "migration-review", immich.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::problem::presentation(&denied).unwrap().key,
+        "server.backup.template"
+    );
+    to.old_executor.store(false, O::SeqCst);
+    let immich_plan = invoke(&c, &store, "migration-review", immich.clone()).await?;
     let mut start = json!({"source":c.first.id,"node":c.second.id,"id":plan["id"],
         "confirm_data":true,"confirm_stop":true,"confirm_pause":true});
     let source = Tunnel::default().request(&c.hub.node,&c.fleet,&c.first.id,
@@ -315,6 +335,31 @@ async fn tagged_transfers_recheck_both_live_protocols_and_executors_before_pausi
             .unwrap();
         let link = Tunnel::default();
         link.check_transfer(&c.fleet, server).await?;
+        if server == &c.second.id {
+            // A 0.19 destination cannot use the new built-in even when
+            // there is no explicit tag. Nothing may reach export.
+            let denied = tokio::time::timeout(
+                Duration::from_secs(2),
+                invoke(&c, &store, "migration-review", immich.clone()),
+            )
+            .await?
+            .unwrap_err();
+            assert_eq!(
+                crate::problem::presentation(&denied).unwrap().key,
+                "server.backup.template"
+            );
+            assert_eq!(from.started.load(O::SeqCst), 0);
+            let mut resume = start.clone();
+            resume["id"] = immich_plan["id"].clone();
+            let denied = invoke(&c, &store, "migration-start", resume)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::problem::presentation(&denied).unwrap().key,
+                "server.backup.template"
+            );
+            assert_eq!(from.started.load(O::SeqCst), 0);
+        }
         upgrade(
             invoke(&c, &store, "migration-start", start.clone())
                 .await

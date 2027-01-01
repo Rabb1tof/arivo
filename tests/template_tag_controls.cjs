@@ -106,6 +106,7 @@ module.exports = async function templateTags(browser) {
     available = true,
     expired = false,
     moved = false,
+    catalogConflict = false,
     offline = false,
     incomplete = false,
     frozen = true,
@@ -189,23 +190,25 @@ module.exports = async function templateTags(browser) {
       const selected = body.image_tag || app.image_tag;
       const selection = selected === 'alias';
       const different = selected !== app.image_tag;
-      const changed = different && !selection;
+      const catalog = catalogConflict && !body.image_tag;
+      const changed = (different || catalogConflict) && !selection;
       return r.fulfill({
         json: {
           id,
           template: app.template,
           installed: app.template_hash,
-          revision: app.template_hash,
+          revision: catalog ? 'd'.repeat(64) : app.template_hash,
           current: '1.2.3',
           next: '1.2.3',
           template_images: app.template_images,
           proposed_tag: body.image_tag || null,
           tag_offers: {
+            moved: catalog,
             tag: available ? '1.2.4' : null,
             major: available ? '2.0.0' : null,
             incomplete: !available,
           },
-          blocked: [],
+          blocked: catalog ? ['Catalog pin conflicts with the selected tag'] : [],
           added: [],
           generated: [],
           retained: [],
@@ -221,7 +224,7 @@ module.exports = async function templateTags(browser) {
           plan: 'c'.repeat(64),
           legacy: false,
           expires: now + (expired ? -1 : 900),
-          changed: different,
+          changed: different || catalogConflict,
           selection_only: selection,
           major: selected === '2.0.0',
           unknown_version: selected === 'latest',
@@ -229,8 +232,8 @@ module.exports = async function templateTags(browser) {
             {
               service: 'app',
               from: repo + ':' + app.image_tag,
-              to: repo + ':' + selected,
-              change: different ? 'tag' : 'same',
+              to: catalog ? repo + ':1.2.4@' + digest('e') : repo + ':' + selected,
+              change: catalog || different ? 'tag' : changed ? 'digest' : 'same',
               configuration: false,
               variables: [],
               was: [],
@@ -290,8 +293,14 @@ module.exports = async function templateTags(browser) {
     await by('[data-frozen-images]').waitFor();
     assert(await by('#view [data-action=restart]').isEnabled());
     assert.deepEqual(results, [{ id: writes[0].request_id }]);
+    const appVersion = by('[data-frozen-version]');
+    const unknownVersion = (await appVersion.textContent()).trim();
+    assert(unknownVersion && !unknownVersion.includes(template.version));
+    app.template_images.app_version = '1.0.4';
     recipe.resolve();
     await by(manual).waitFor();
+    assert.equal((await appVersion.textContent()).trim(), '1.0.4');
+    delete app.template_images.app_version;
     assert((await by('#instance-images').textContent()).includes(digest('a')));
     await by(manual).focus();
     offers.resolve();
@@ -321,6 +330,18 @@ module.exports = async function templateTags(browser) {
     await page.keyboard.press('Escape');
     moved = false;
     await page.goto(origin + '/#project/' + encodeURIComponent(id));
+    catalogConflict = true;
+    await enter('[data-action=recipe-review]');
+    await by('#recipe-review .warn').filter({ hasText: 'Catalog pin conflicts' }).waitFor();
+    assert.equal(await by(approve).count(), 0);
+    assert(await by('#recipe-review ' + proposed).isEnabled());
+    await enter('#recipe-review [data-action=review-image-tag][data-id="1.2.3"]');
+    await by(approve).waitFor();
+    assert.deepEqual(plans.at(-1), { id, image_tag: '1.2.3' });
+    assert((await by('#recipe-review').textContent()).includes(digest('b')));
+    await page.keyboard.press('Escape');
+    assert.equal(writes.length, 1);
+    catalogConflict = false;
     await enter('[data-action=recipe-review]');
     await enter('#recipe-review [data-action=review-image-tag][data-id="2.0.0"]');
     await enter(approve);
@@ -396,13 +417,29 @@ module.exports = async function templateTags(browser) {
     frozen = true;
     wrongRelease = true;
     await page.goto(origin + '/#projects');
+    const listed = by('.deployment small[title]');
+    await listed.waitFor();
+    assert.equal(await listed.getAttribute('title'), unknownVersion);
+    assert(!(await listed.textContent()).includes(template.version));
     const late = page.waitForResponse(endpoint + 'nodes/local/installed-recipe');
     await page.goto(origin + '/#project/' + encodeURIComponent(id));
     await late;
     await by('[data-frozen-images]').waitFor();
+    assert.equal((await appVersion.textContent()).trim(), unknownVersion);
     assert.equal(await by(manual).count(), 0);
     assert(await by('#view [data-action=restart]').isEnabled());
+    // A previous built-in can predate explicit tags. Only the executor
+    // can supply its image details, independently of the recipe version.
+    delete app.image_tag;
+    app.template_hash = 'b'.repeat(64);
+    await page.goto(origin + '/#projects');
+    await listed.waitFor();
+    assert.equal(await listed.getAttribute('title'), unknownVersion);
+    assert(!(await listed.textContent()).includes(template.version));
     node.template_image_tags = false;
+    await page.reload();
+    await listed.waitFor();
+    assert.equal(await listed.getAttribute('title'), template.version);
     await page.goto(origin + '/#deploy/it-tools');
     await by('#deploy-form .recipe-setup').waitFor();
     assert.equal(await by(setup).count(), 0);

@@ -242,10 +242,16 @@ def update_arivo(panel, work, binary, key, channel, password, secret):
 def check_offers(panel, keys):
     rows = panel.send("panel/update-center", {"node": "local"})["servers"][0]["rows"]
     for key in keys:
+        check_versions(rows, key)
         match = [r for r in rows if r.get("project") == key and r.get("template_image_tags")]
         assert len(match) == 1, (key, [(r["kind"], r["status"]) for r in rows if r.get("project") == key])
         assert match[0]["source"] == IMAGE + FIRST
         assert any(o["kind"] == "tag" and o["version"] == SECOND for o in match[0]["offers"])
+
+
+def check_versions(rows, key):
+    versions = {r["kind"]: r["version"] for r in rows if r.get("project") == key}
+    assert versions["app"] == "" and versions["template"] == FIRST
 
 
 def scans(panel, server, keys):
@@ -300,7 +306,7 @@ def exercise_changes(panel, server, images):
     assert review(panel, key, "latest")["changed"]
     print("ok  AC3 alias change saves without restart, unrelated tag movement has no effect")
 
-    for name, tag in (("chosen", "latest"), ("custom", "chosen-build")):
+    for name, tag in (("chosen", "latest"), ("custom", "local")):
         server.tags[tag] = a
         cfg = config(name, tag)
         key = install(panel, cfg)
@@ -308,6 +314,9 @@ def exercise_changes(panel, server, images):
         server.tags[tag] = b
         plan = review(panel, key, tag)
         assert plan["changed"] and plan["needs_backup"]
+        scan = mutate(panel, "project-version", id=key)
+        assert scan["available"] and scan["items"][0]["source"] == "registry"
+        assert scan["template_images"]["app_digest"] == original["image"]
         assert state(panel, key) == original
         server.unavailable = True
         try:
@@ -337,10 +346,22 @@ def exercise_changes(panel, server, images):
         verify_image(state(panel, key), b, "B")
         check_settings(panel,key,cfg,"edited")
         assert not mutate(panel, "project-version", id=key)["available"]
-        # A local administrator may have moved the previous release alias.
-        # Reject the rollback before stopping the healthy current release.
+        # A local administrator may have moved the active or previous alias.
+        # Discovery reads the verified release images and the running container.
         active = state(panel, key)
         name = "arivo-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+        running_alias = f"{name}-app:{active['release'][:12]}"
+        root("docker", "tag", edited["image"], running_alias)
+        try:
+            scan = mutate(panel, "project-version", id=key)
+            plan = review(panel, key, tag)
+            assert not scan["available"] and not plan["changed"]
+            assert scan["template_images"]["app_digest"] == active["image"]
+            assert plan["services"][0]["current_digest"] == active["image"]
+            assert state(panel, key) == active
+        finally:
+            root("docker", "tag", active["image"], running_alias)
+        # Reject a changed rollback alias before stopping the healthy release.
         alias = f"{name}-app:{edited['release'][:12]}"
         assert root("docker", "image", "inspect", "-f", "{{.Id}}", alias) == edited["image"]
         root("docker", "tag", active["image"], alias)
@@ -457,6 +478,7 @@ def run(previous, current):
         assert state(panel, peer) == baseline[peer]
         check_offers(panel, [peer])
         center = panel.send("panel/update-center", {"node": "local"})["servers"][0]
+        check_versions(center["rows"], manual)
         assert not any(row.get("project") == manual and row.get("template_image_tags")
                        and row.get("offers") for row in center["rows"])
         print("ok  AC9 manual twins cancel without restart and install only on the confirmed instance")

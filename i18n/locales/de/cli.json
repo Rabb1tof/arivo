@@ -224,7 +224,7 @@
   "cli.removal.preserve_sites": "Arivo entfernt nur die unveränderten UFW-Regeln, die es für den Zugang zur Oberfläche angelegt hat. Regeln für Websites und Anwendungen bleiben erhalten.",
   "cli.removal.remove_rules": "Nur unveränderte, von Arivo hinzugefügte UFW-Regeln werden entfernt.",
   "cli.removal.system": "Der Dienst, die Oberfläche oder der Agent, Anmeldeeinstellungen, Verlauf, Schlüssel und lokale Arivo-Sicherungen werden gelöscht.",
-  "cli.removal.keep": "Anwendungen, ihre Daten und Routen bleiben erhalten.",
+  "cli.removal.keep": "Anwendungen, ihre Daten und Anwendungsrouten bleiben erhalten. Arivo deaktiviert das Traefik-Dashboard und entfernt Routing-Berechtigungen für externe Dienste und alle damit verbundenen Regeln.",
   "cli.removal.purge": "Arivo-Anwendungen und ihre Daten werden unwiderruflich gelöscht. Um sie zu behalten, verwenden Sie --keep-apps.",
   "cli.removal.volume": "  Volume {vol}",
   "cli.removal.untouched": "Fremde Dienste, Dateien in /srv/arivo/sources und andere VPS bleiben unverändert.",

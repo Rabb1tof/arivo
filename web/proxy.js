@@ -48,7 +48,7 @@ import {
 import { nodeName } from './targets.js';
 import { accessIssue, accessNote } from './server-access.js';
 import { domainPolicy } from './domain-policy.js';
-import { confirmDetach, parseNames } from './catalog.js';
+import { confirmDetach, parseNames, reservedNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
 import { mountNodeRoutes } from './node-routes.js';
 import { dashboardControls } from './traefik-dashboard.js';
@@ -837,12 +837,14 @@ async function editor(host, kind) {
   }
   const target = route?.target || targets[0][0];
   const port = route?.port || routePorts(ctx.projects.find((p) => p.id === target))[0] || '';
+  const reserved = tcp ? reservedNames(ctx.info, true) : null;
+  const free = reserved ? ctx.free.filter((name) => !reserved.has(name)) : ctx.free;
   dialog(
     tcp ? phrase('gateway.passthrough') : phrase('gateway.host'),
     form(
       'save-route',
       html`
-        ${ctx.free.length ? select('saved_domain', phrase('gateway.free'), [['', phrase('gateway.manual')], ...ctx.free.map((value) => [value, value])], '', 'route-domain') : ''}
+        ${free.length ? select('saved_domain', phrase('gateway.free'), [['', phrase('gateway.manual')], ...free.map((value) => [value, value])], '', 'route-domain') : ''}
         ${field('host', tcp ? phrase('gateway.name') : phrase('common.domain'), host, { required: true, maxLength: 253, hint: tcp ? phrase('gateway.sni_help') : phrase('gateway.http'), placeholder: tcp ? 'stream.example.org' : 'app.example.org' })}
         ${select('target', phrase('services.service'), targets, target, 'route-target')}
         ${field('port', phrase('gateway.internal'), port, { type: 'number', min: 1, max: 65535, required: true, placeholder: '8080', hint: joinText(phrase('gateway.private'), ' ', tcp ? phrase('gateway.tls') : phrase('gateway.expose')) })}

@@ -195,6 +195,9 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     let mut comparison = old.clone();
     comparison.template.clear();
     comparison.recipe = None;
+    // Generic Compose injects user variables into the primary service.
+    // Template releases keep placeholders in compose.json and use an env file.
+    comparison.env.clear();
     let mut before = crate::compose::plan(source, &comparison, "review")?.model;
     templates::configure(&mut before, old)?;
     let mut fields = Vec::new();
@@ -286,9 +289,20 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     let mut raw = cfg.clone();
     raw.template.clear();
     raw.recipe = None;
+    raw.env.clear();
     let mut after = crate::compose::plan(&bytes, &raw, "review")?.model;
-    if cfg.ports.len() == meta.ports.len() || cfg.template == "3x-ui" {
-        templates::configure(&mut after, &cfg)?;
+    if (cfg.ports.len() == meta.ports.len() || cfg.template == "3x-ui")
+        && let Err(error) = templates::configure(&mut after, &cfg)
+    {
+        if image_change || cfg.image_tag.is_none() || cfg.template_hash == old.template_hash {
+            return Err(error);
+        }
+        // Show the conflicting catalog requirement without losing the
+        // installed recipe's independent image offers. Never approve this plan.
+        let mut catalog = cfg.clone();
+        catalog.image_tag = None;
+        templates::configure(&mut after, &catalog)?;
+        blockers.push(Msg("server.recipe_update.catalog_tag_conflict").into());
     }
     crate::template_tags::check_group(&cfg.template, &after)?;
     let metadata = crate::template_tags::metadata(&old.template, source, old.image_tag.as_deref())?;
@@ -456,45 +470,92 @@ pub(crate) struct Images {
     pub manifests: BTreeMap<String, String>,
 }
 
+// Never expose image environment values. Conflicting declarations cannot
+// establish which version or data directory the container would use.
+fn image_env<'a>(image: &'a Value, key: &str) -> Option<&'a str> {
+    let mut values = image["Config"]["Env"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|line| line.strip_prefix(key));
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
 fn verify_version(cfg: &Config, pin: &Pin, image: &Value) -> Result<()> {
-    if pin.manifest.is_empty() {
-        return Ok(());
-    }
     if matches!(cfg.template.as_str(), "n8n" | "immich")
         && crate::template_tags::coupled(&cfg.template, &pin.service)
-        && let Some(label) = image["Config"]["Labels"]["org.opencontainers.image.version"].as_str()
-        && !label.is_empty()
     {
+        let label = field(
+            &image["Config"]["Labels"],
+            "org.opencontainers.image.version",
+        );
+        let expected = version(&pin.reference);
         ensure!(
-            label.trim_start_matches('v') == version(&pin.reference).trim_start_matches('v'),
+            !label.is_empty()
+                && label.strip_prefix('v').unwrap_or(label)
+                    == expected.strip_prefix('v').unwrap_or(expected),
             Msg("server.recipe_update.linked_tag")
         );
     }
-    let variable = match database(&pin.reference) {
-        Some("postgres") => "PG_VERSION=",
-        Some("mariadb") => "MARIADB_VERSION=",
-        Some("redis") => "REDIS_VERSION=",
+    let kind = database(&pin.reference);
+    let (family, variable) = match kind {
+        Some("postgres" | "immich-postgres") => ("postgres", "PG_VERSION="),
+        Some("mariadb") => ("mariadb", "MARIADB_VERSION="),
+        Some("redis") => ("redis", "REDIS_VERSION="),
         _ => return Ok(()),
     };
-    let actual = image["Config"]["Env"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .find_map(|line| line.strip_prefix(variable));
+    let incompatible = Msg("server.recipe_update.upgrade_path");
     let tag = version(&pin.reference);
     let selected = tag.split('-').next().unwrap_or_default();
-    // Validate the image's own database version as well as the mutable tag.
+    let branch = selected.split('.').next().unwrap_or_default();
+    let major = branch.parse::<u64>().map_err(|_| incompatible)?;
     // Debian packages may include an epoch and a distribution suffix.
-    // Nothing from Config.Env may leave the executor.
-    let matches = actual.is_some_and(|v| {
-        let value = v.split_once(':').map_or(v, |(_, value)| value);
-        value.split(['+', '-']).next() == Some(selected)
-    });
+    let actual = image_env(image, variable).ok_or(incompatible)?;
+    let actual = actual.split_once(':').map_or(actual, |(_, value)| value);
+    let actual = actual.split(['+', '-']).next().ok_or(incompatible)?;
+    if kind == Some("immich-postgres") {
+        // The signed VectorChord tag names the PostgreSQL major only.
+        ensure!(
+            actual
+                .split_once('.')
+                .is_some_and(|(v, patch)| { v == selected && patch.parse::<u64>().is_ok() }),
+            incompatible
+        );
+    } else {
+        ensure!(
+            actual == selected && crate::template_tags::known(tag),
+            incompatible
+        );
+    }
+
+    // A changed VOLUME can hide existing data behind an anonymous mount.
+    // Check the installed recipe, including databases of linked templates.
+    let model: Value = serde_saphyr::from_slice(&recipes::bytes(cfg)?)?;
+    let path =
+        crate::template_tags::database_mount(family, &model["services"][&pin.service], major)
+            .ok_or(incompatible)?;
+    let mounts = &image["Config"]["Volumes"];
     ensure!(
-        matches && crate::template_tags::known(tag),
-        Msg("server.recipe_update.upgrade_path")
+        mounts
+            .as_object()
+            .is_some_and(|v| v.len() == 1 && v.contains_key(path))
+            || family == "redis"
+                && (mounts.is_null() || mounts.as_object().is_some_and(serde_json::Map::is_empty)),
+        incompatible
     );
+    if family == "postgres" {
+        let directory = if major >= 18 {
+            format!("{path}/{major}/docker")
+        } else {
+            path.to_owned()
+        };
+        ensure!(
+            image_env(image, "PG_MAJOR=") == Some(branch)
+                && image_env(image, "PGDATA=") == Some(directory.as_str()),
+            incompatible
+        );
+    }
     Ok(())
 }
 
@@ -531,11 +592,33 @@ fn database(image: &str) -> Option<&'static str> {
         "docker.io/library/postgres" => Some("postgres"),
         "docker.io/library/mariadb" => Some("mariadb"),
         "docker.io/library/redis" => Some("redis"),
-        "ghcr.io/immich-app/postgres" | "docker.io/valkey/valkey" | "docker.io/library/mysql" => {
-            Some("special")
-        }
+        "ghcr.io/immich-app/postgres" => Some("immich-postgres"),
+        "docker.io/valkey/valkey" | "docker.io/library/mysql" => Some("special"),
         _ => None,
     }
+}
+
+// Compose down would detach the anonymous parent volume created by the old
+// PostgreSQL 19 recipe. Even an ordinary restart must preserve that container
+// until its administrator has exported and restored the database.
+pub(crate) fn check_immich_storage(root: &Path, item: &Deployment) -> Result<()> {
+    if item.config.template != "immich" {
+        return Ok(());
+    }
+    let source = runtime::frozen_compose(root, item)?;
+    let template: Value = serde_saphyr::from_slice(&source)?;
+    let database = &template["services"]["database"];
+    let image = field(database, "image");
+    let migration = Msg("server.recipe_update.immich_storage");
+    let pg = major(version(image)).ok_or(migration)?;
+    let file = runtime::control_dir(root, item).join("compose.json");
+    let installed: Value = serde_json::from_slice(&runtime::read_limited(&file, 1024 * 1024)?)?;
+    ensure!(
+        crate::template_tags::database_mount("postgres", &installed["services"]["database"], pg)
+            .is_some(),
+        migration
+    );
+    Ok(())
 }
 
 fn check_service_version(template: &str, service: &str, old: &str, next: &str) -> Result<()> {
@@ -546,7 +629,7 @@ fn check_service_version(template: &str, service: &str, old: &str, next: &str) -
         // Unknown layouts and database-specific images require a separately
         // reviewed migration. Never infer compatibility from an alias.
         ensure!(
-            repository(old) == repository(next) && family != "special",
+            repository(old) == repository(next) && !matches!(family, "special" | "immich-postgres"),
             Msg("server.recipe_update.upgrade_path")
         );
         crate::template_tags::transition(family, version(old), version(next))?;
@@ -729,7 +812,7 @@ pub(crate) fn saved_images(root: &Path, item: &Deployment) -> Result<BTreeMap<St
     Ok(current)
 }
 
-pub async fn execute(root: &Path, req: Request) -> Result<Value> {
+pub async fn execute(root: &Path, mut req: Request) -> Result<Value> {
     if let Some(expires) = req.review_expires {
         ensure!(
             req.approval.is_none() && expires > crate::now() && expires <= crate::now() + 900,
@@ -747,12 +830,25 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         crate::language::Msg("server.apps.not_template")
     );
     let dir = runtime::control_dir(root, &item);
-    let source = if dir.join("template.yaml").try_exists()? {
-        runtime::read_limited(&dir.join("template.yaml"), 112 * 1024)?
+    let recipe_path = dir.join("template.yaml");
+    let recorded = recipe_path.try_exists()?;
+    let source = if recorded {
+        runtime::read_limited(&recipe_path, 112 * 1024)?
     } else {
         recipes::bytes(&item.config)?.into_owned()
     };
     let mut changes = candidate(&item, &source, &req)?;
+    if req.revision.is_empty() {
+        // A legacy image request has no stored revision to send. Bind its
+        // confirmation to the exact recipe recovered by the executor.
+        req.revision.clone_from(&changes.cfg.template_hash);
+    }
+    if let Err(error) = check_immich_storage(root, &item) {
+        changes.reasons.push(
+            crate::problem::presentation(&error)
+                .unwrap_or_else(|| Msg("server.recipe_update.immich_storage").presentation()),
+        );
+    }
     let current = saved_images(root, &item)?;
     changes.report["template_images"]["app_digest"] = json!(current.get("app"));
     if changes.report["legacy"] == true {
@@ -852,8 +948,25 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
             && changes.report["template_images"]["enabled"] == true
         {
             drop(_hold);
-            changes.report["tag_offers"] =
+            let mut offers =
                 crate::template_tags::discovery(root, &item.config, &changes.before).await;
+            if changes.report["installed"] != changes.report["revision"] {
+                // A catalog comparison deliberately keeps unchanged image
+                // references pinned. Check the installed tag separately.
+                for &name in crate::template_tags::group(&item.config.template) {
+                    let reference = field(&changes.before["services"][name], "image");
+                    match Pin::resolve(&auth, name, reference).await {
+                        Ok(pin) => {
+                            let id = current.get(name).ok_or(Msg("server.apps.compare_images"))?;
+                            if pin.target(id) != id {
+                                offers["moved"] = json!(true);
+                            }
+                        }
+                        Err(_) => offers["incomplete"] = json!(true),
+                    }
+                }
+            }
+            changes.report["tag_offers"] = offers;
         }
         return Ok(changes.report);
     };
@@ -899,6 +1012,15 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
                     .registry_manifests
                     .insert(pin.service.clone(), pin.manifest.clone());
             }
+        }
+        if !recorded && item.config.template_hash.is_empty() {
+            // A tag-only decision keeps this release directory. Freeze the
+            // reviewed legacy recipe before either receipt refers to its hash.
+            ensure!(
+                selected.config.template_hash == digest(&source),
+                Msg("server.deploy.installed_revision")
+            );
+            crate::util::write_atomic(&recipe_path, &source, 0o600)?;
         }
         save_choice(root, &item, &selected)?;
         selected
@@ -1122,10 +1244,68 @@ esac
                 publish(&manifest)?;
                 let dir = runtime::control_dir(root, &item);
                 fs::create_dir_all(&dir)?;
-                fs::write(dir.join("template.yaml"), &source)?;
                 let ids = json!({"app":image}).to_string();
-                fs::write(dir.join("compose-images.json"), &ids)?;
                 item.runtime.targets.push("docker:sample-app-1".into());
+                // Before catalog hashes existed the private release contained
+                // only the rendered Compose file and immutable image IDs.
+                let mut legacy = item.clone();
+                legacy.config.image_tag = None;
+                legacy.config.template_hash.clear();
+                let mut saved = crate::compose::plan(&source, &legacy.config, "review")?.model;
+                saved["services"]["app"]["image"] = json!("local-app:111111111111");
+                saved["services"]["app"]["labels"] = json!({"io.arivo.release":"111111111111"});
+                fs::write(dir.join("compose.json"), serde_json::to_vec(&saved)?)?;
+                fs::write(dir.join("compose-images.json"), &ids)?;
+                runtime::save(root, &legacy)?;
+                let mut choose = req.clone();
+                choose.revision.clear();
+                choose.image_tag = Some("1.2.3".into());
+                let plan = execute(root, choose.clone()).await?;
+                assert!(plan["legacy"] == true && plan["selection_only"] == true);
+                assert!(!dir.join("template.yaml").exists());
+                choose.approval = Some(serde_json::from_value(
+                    json!({"plan":plan["plan"],"expires":plan["expires"],"confirm":true}),
+                )?);
+                assert!(execute(root, choose.clone()).await.is_err());
+                assert!(!dir.join("template.yaml").exists());
+                assert_eq!(
+                    runtime::active(root, &req.id)?.fingerprint()?,
+                    legacy.fingerprint()?
+                );
+                choose.approval.as_mut().unwrap().reviewed_legacy = true;
+                execute(root, choose).await?;
+                let recorded = runtime::active(root, &req.id)?;
+                assert_eq!(recorded.config.template_hash, digest(&source));
+                assert_eq!(recorded.config.image_tag.as_deref(), Some("1.2.3"));
+                assert_eq!(recorded.runtime.release, legacy.runtime.release);
+                assert_eq!(recorded.runtime.targets, legacy.runtime.targets);
+                assert_eq!(fs::read(dir.join("template.yaml"))?, source);
+                assert_eq!(fs::read_to_string(dir.join("compose-images.json"))?, ids);
+                assert_eq!(
+                    fs::read(dir.join("compose.json"))?,
+                    serde_json::to_vec(&saved)?
+                );
+                // A new catalog revision cannot replace latest implicitly.
+                // The independent check must still find its moved digest.
+                let mut previous = item.clone();
+                let prior = format!("# Older catalog\n{}", std::str::from_utf8(&source)?);
+                previous.config.template_hash = digest(&prior);
+                fs::write(dir.join("template.yaml"), prior)?;
+                let before = format!("sha256:{}", digest("previous"));
+                fs::write(
+                    dir.join("compose-images.json"),
+                    json!({"app":before}).to_string(),
+                )?;
+                runtime::save(root, &previous)?;
+                let catalog = execute(root, req.clone()).await?;
+                assert_eq!(catalog["tag_offers"]["moved"], true);
+                assert_eq!(catalog["services"][0]["next_digest"], before);
+                assert_eq!(
+                    runtime::active(root, &req.id)?.fingerprint()?,
+                    previous.fingerprint()?
+                );
+                fs::write(dir.join("template.yaml"), &source)?;
+                fs::write(dir.join("compose-images.json"), &ids)?;
                 runtime::save(root, &item)?;
                 req.image_tag = Some("1.2.3".into());
                 let plan = execute(root, req.clone()).await?;
@@ -1157,6 +1337,91 @@ esac
                     op,
                     "manifest inspect" | "image inspect" | "container inspect"
                 )));
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn route_discovery_cannot_revert_an_approved_tag_of_the_same_image() -> Result<()> {
+        use crate::{routes, runtime::lifecycle_tests::SANDBOX};
+        use std::{fs, time::Duration};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let (mut item, req, _) = example("it-tools")?;
+        item.config.image_tag = Some("latest".into());
+        item.runtime.template_image_id = Some(format!("sha256:{}", digest("image-a")));
+        item.runtime
+            .registry_manifests
+            .insert("app".into(), format!("sha256:{}", digest("manifest-a")));
+        item.runtime.targets.push("docker:sample-app-1".into());
+        item.runtime.primary = Some(item.runtime.targets[0].clone());
+        item.runtime.endpoint = Some(format!("172.18.0.2:{}", item.config.port));
+        let dir = runtime::control_dir(root, &item);
+        fs::create_dir_all(&dir)?;
+        runtime::save(root, &item)?;
+        fs::write(
+            root.join("routes.json"),
+            serde_json::to_vec(&json!({
+                "info.example.org":{"host":"info.example.org","instance":req.id,
+                    "target":item.runtime.endpoint,"enabled":true,"external":false}
+            }))?,
+        )?;
+        // Pause discovery after reading the deployment but before learning the new IP.
+        fs::write(
+            root.join("docker.sh"),
+            format!(
+                r#"set -eu
+cd "$FIXTURE"
+touch inspecting
+while [ ! -e saved ]; do sleep 0.01; done
+echo "/sample-app-1|{}|app|true|172.18.0.44"
+"#,
+                item.config.runtime()
+            ),
+        )?;
+        SANDBOX
+            .scope(root.into(), async {
+                let choose = async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !root.join("inspecting").exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await?;
+                    let _lock = runtime::lock(root)?;
+                    let mut selected = item.clone();
+                    selected.config.image_tag = Some("1.2.3".into());
+                    save_choice(root, &item, &selected)?;
+                    fs::write(root.join("saved"), [])?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let (refresh, saved) = tokio::join!(routes::refresh(root), choose);
+                saved?;
+                let assert_choice = || -> Result<()> {
+                    let active = runtime::active(root, &req.id)?;
+                    assert_eq!(active.config.image_tag.as_deref(), Some("1.2.3"));
+                    assert_eq!(
+                        fs::read(dir.join("manifest.json"))?,
+                        serde_json::to_vec(&active)?
+                    );
+                    Ok(())
+                };
+                assert_choice()?;
+                assert_eq!(
+                    refresh.unwrap_err().downcast::<Msg>()?.0,
+                    "server.gateway.release_changed"
+                );
+                assert!(!root.join("published").exists());
+                routes::refresh(root).await?;
+                assert_choice()?;
+                let target = format!("172.18.0.44:{}", item.config.port);
+                assert_eq!(routes::list(root)?["info.example.org"].target, target);
+                assert_eq!(
+                    runtime::active(root, &req.id)?.runtime.endpoint,
+                    Some(target)
+                );
                 Ok(())
             })
             .await
@@ -1271,6 +1536,171 @@ esac
     }
 
     #[test]
+    fn older_installations_compare_template_placeholders_and_preserve_variables() -> Result<()> {
+        for id in ["postgres", "n8n", "3x-ui", "filebrowser"] {
+            let (mut item, mut req, source) = example(id)?;
+            item.config.template_hash.clear();
+            if id != "n8n" {
+                item.config.domains.clear();
+            }
+            let deployed = crate::compose::plan(&source, &item.config, "review")?.model;
+            req.revision.clear();
+            req.image_tag = Some(version(field(&deployed["services"]["app"], "image")).into());
+            let plan = candidate(&item, &source, &req)?;
+            assert!(plan.reasons.is_empty(), "{id}: {:?}", plan.reasons);
+            assert_eq!(plan.report["legacy"], true);
+            assert_eq!(plan.before, deployed, "{id}");
+            assert_eq!(plan.after, deployed, "{id}");
+            assert_eq!(plan.cfg.env, item.config.env, "{id}");
+            assert!(!plan.report.to_string().contains(&"a".repeat(32)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn untagged_catalog_checks_the_cached_group_before_creating_release_tags() -> Result<()> {
+        use crate::runtime::lifecycle_tests::SANDBOX;
+        use std::fs;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let (mut item, req, _) = example("n8n")?;
+        let dir = runtime::control_dir(root, &item);
+        fs::create_dir_all(&dir)?;
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let ids = ["app", "db", "runner"].map(|name| (name, format!("sha256:{}", digest(name))));
+        for (name, id) in &ids {
+            fs::write(root.join(name), id)?;
+        }
+        let ids = BTreeMap::from(ids);
+        let save = |service: &str, config: &Value| {
+            let id = &ids[service];
+            fs::write(
+                root.join(id),
+                json!([{"Id":id,"Os":"linux","Architecture":arch,"Config":config}]).to_string(),
+            )
+        };
+        let label = json!({"Labels":{"org.opencontainers.image.version":item.config.version}});
+        let database = json!({"Env":["PG_VERSION=17.12","PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"],
+            "Volumes":{"/var/lib/postgresql/data":{}}});
+        save("app", &label)?;
+        save("db", &database)?;
+        save("runner", &json!({}))?;
+        fs::write(
+            root.join("docker.sh"),
+            r#"set -eu
+cd "$FIXTURE"
+echo "$1 $2" >> calls
+case "$1 $2" in
+    "image inspect")
+        if [ "$3" = --format ]; then
+            case "$5" in
+                n8nio/n8n:*) cat app ;;
+                n8nio/runners:*) cat runner ;;
+                postgres:*) cat db ;;
+                *) exit 1 ;;
+            esac
+        else
+            cat "$4"
+        fi ;;
+    "tag "*|"compose "*) ;;
+    *) exit 1 ;;
+esac
+"#,
+        )?;
+        SANDBOX
+            .scope(root.into(), async {
+                for expected in [
+                    "server.recipe_update.linked_tag",
+                    "server.recipe_update.upgrade_path",
+                ] {
+                    let error = crate::containers::prepare(
+                        root,
+                        &mut item,
+                        Some(&req.revision),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(crate::problem::presentation(&error).unwrap().key, expected);
+                    assert!(!dir.join("compose-images.json").exists());
+                    assert!(
+                        fs::read_to_string(root.join("calls"))?
+                            .lines()
+                            .all(|op| op == "image inspect")
+                    );
+                    save("runner", &label)?;
+                    let mut moved = database.clone();
+                    moved["Env"][2] = json!("PGDATA=/elsewhere");
+                    save("db", &moved)?;
+                }
+                let (mut single, single_req, _) = example("postgres")?;
+                let error = crate::containers::prepare(
+                    root,
+                    &mut single,
+                    Some(&single_req.revision),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    crate::problem::presentation(&error).unwrap().key,
+                    "server.recipe_update.upgrade_path"
+                );
+                assert!(!dir.join("compose-images.json").exists());
+                save("db", &database)?;
+                crate::containers::prepare(root, &mut item, Some(&req.revision), None, None)
+                    .await?;
+                assert!(item.config.image_tag.is_none());
+                assert_eq!(json!(saved_images(root, &item)?), json!(ids));
+                let calls = fs::read_to_string(root.join("calls"))?;
+                assert_eq!(calls.lines().filter(|op| op.starts_with("tag ")).count(), 3);
+                assert!(!calls.contains("pull") && !calls.contains("manifest"));
+                Ok(())
+            })
+            .await
+    }
+
+    #[test]
+    fn incompatible_catalog_is_blocked_without_hiding_installed_image_choices() -> Result<()> {
+        let (mut item, mut req, source) = example("wordpress")?;
+        let older = std::str::from_utf8(&source)?.replace("php8.5-apache", "php8.4-apache");
+        item.config.template_hash = digest(&older);
+        item.config.image_tag = Some("7.2.0-php8.4-apache".into());
+        let plan = candidate(&item, older.as_bytes(), &req)?;
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|e| e.key == "server.recipe_update.catalog_tag_conflict")
+        );
+        assert_eq!(plan.report["template_images"]["enabled"], true);
+        assert_eq!(
+            plan.report["template_images"]["selected_tag"],
+            "7.2.0-php8.4-apache"
+        );
+        assert_eq!(plan.cfg.image_tag, item.config.image_tag);
+        req.revision.clone_from(&item.config.template_hash);
+        req.image_tag = Some("7.2.1-php8.4-apache".into());
+        let change = candidate(&item, older.as_bytes(), &req)?;
+        assert!(change.reasons.is_empty());
+        assert_eq!(
+            change.after["services"]["app"]["image"],
+            "wordpress:7.2.1-php8.4-apache"
+        );
+        assert_eq!(
+            change.before["services"]["db"],
+            change.after["services"]["db"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn catalog_and_image_operations_refuse_unverified_database_and_pair_changes() -> Result<()> {
         for (template, service, old, next) in [
             ("n8n", "db", "postgres:17.12-alpine", "postgres:latest"),
@@ -1319,7 +1749,6 @@ esac
             "postgres:17.12-alpine",
             "postgres:17.13-alpine",
         )?;
-        let (old, _, _) = example("n8n")?;
         let mut pin = Pin {
             service: "runner".into(),
             reference: "n8nio/runners:2.50.19".into(),
@@ -1327,29 +1756,148 @@ esac
             config: format!("sha256:{}", digest("config")),
         };
         let labels = |v: &str| json!({"Config":{"Labels":{"org.opencontainers.image.version":v}}});
-        verify_version(&old.config, &pin, &labels("2.50.19"))?;
-        assert!(verify_version(&old.config, &pin, &labels("2.50.18")).is_err());
-        pin.service = "db".into();
-        for (reference, env) in [
-            ("postgres:17.12-alpine", "PG_VERSION=17.12"),
-            (
-                "docker.io/library/postgres:17.12-alpine",
-                "PG_VERSION=17.12",
-            ),
-            (
-                "index.docker.io/mariadb:11.8.10",
-                "MARIADB_VERSION=1:11.8.10+maria~ubu2404",
-            ),
-            ("mariadb:11.8.10", "MARIADB_VERSION=1:11.8.10+maria~ubu2404"),
-            ("redis:8.8.6-alpine", "REDIS_VERSION=8.8.6"),
+        for id in ["n8n", "immich"] {
+            let (item, _, source) = example(id)?;
+            let model: Value = serde_saphyr::from_slice(&source)?;
+            for &service in crate::template_tags::group(id) {
+                pin.service = service.into();
+                pin.reference = field(&model["services"][service], "image").into();
+                verify_version(&item.config, &pin, &labels(&item.config.version))?;
+                for bad in [
+                    labels("2.50.18"),
+                    labels(""),
+                    json!({}),
+                    labels("vv2.50.19"),
+                ] {
+                    assert!(
+                        verify_version(&item.config, &pin, &bad).is_err(),
+                        "{id}/{service}"
+                    );
+                }
+            }
+        }
+        let pg = json!({"Config":{"Env":["PG_VERSION=17.12","PG_MAJOR=17","PGDATA=/var/lib/postgresql/data"],
+            "Volumes":{"/var/lib/postgresql/data":{}}}});
+        let maria = json!({"Config":{"Env":["MARIADB_VERSION=1:11.8.10+maria~ubu2404"],"Volumes":{"/var/lib/mysql":{}}}});
+        let redis = json!({"Config":{"Env":["REDIS_VERSION=8.8.6"]}});
+        for (template, service, reference, image) in [
+            ("postgres", "app", "postgres:17.12-alpine", &pg),
+            ("n8n", "db", "docker.io/library/postgres:17.12-alpine", &pg),
+            ("wordpress", "db", "index.docker.io/mariadb:11.8.10", &maria),
+            ("mariadb", "app", "mariadb:11.8.10", &maria),
+            ("redis", "app", "redis:8.8.6-alpine", &redis),
         ] {
+            let (item, _, _) = example(template)?;
+            pin.service = service.into();
             pin.reference = reference.into();
-            verify_version(&old.config, &pin, &json!({"Config":{"Env":[env]}}))?;
-            for other in [json!({"Config":{"Env":["PG_VERSION=18.0"]}}), json!({})] {
-                assert!(verify_version(&old.config, &pin, &other).is_err());
+            verify_version(&item.config, &pin, image)?;
+            let mut stray = image.clone();
+            stray["Config"]["Volumes"]["/untracked"] = json!({});
+            let mut mismatch = image.clone();
+            mismatch["Config"]["Env"][0] = json!("PG_VERSION=18.0");
+            for other in [mismatch, stray, json!({})] {
+                assert!(
+                    verify_version(&item.config, &pin, &other).is_err(),
+                    "{reference}"
+                );
+            }
+            if matches!(template, "postgres" | "n8n") {
+                for (index, invalid) in [
+                    (2, "PGDATA=/outside"),
+                    (2, "PGDATA=/var/lib/postgresql/data/other"),
+                    (1, "PG_MAJOR=18"),
+                ] {
+                    let mut moved = pg.clone();
+                    moved["Config"]["Env"][index] = json!(invalid);
+                    assert!(verify_version(&item.config, &pin, &moved).is_err());
+                }
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn immich_postgres_requires_the_parent_mount_in_the_selected_recipe() -> Result<()> {
+        let (mut item, _, source) = example("immich")?;
+        let pin = Pin {
+            service: "database".into(),
+            reference: "ghcr.io/immich-app/postgres:19-vectorchord1.5.0".into(),
+            manifest: format!("sha256:{}", digest("manifest")),
+            config: format!("sha256:{}", digest("config")),
+        };
+        let image = json!({"Config":{"Env":["PG_VERSION=19.0-1.pgdg12+1","PG_MAJOR=19",
+            "PGDATA=/var/lib/postgresql/19/docker"],"Volumes":{"/var/lib/postgresql":{}}}});
+        verify_version(&item.config, &pin, &image)?;
+        let mut unknown = image.clone();
+        unknown["Config"]["Env"][2] = json!("PGDATA=/var/lib/postgresql/data");
+        assert!(verify_version(&item.config, &pin, &unknown).is_err());
+        let mut duplicate = image.clone();
+        duplicate["Config"]["Env"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("PGDATA=/outside"));
+        assert!(verify_version(&item.config, &pin, &duplicate).is_err());
+        let old = std::str::from_utf8(&source)?.replace(
+            "database:/var/lib/postgresql]",
+            "database:/var/lib/postgresql/data]",
+        );
+        item.config.template_hash = digest(&old);
+        recipes::use_installed(&mut item.config, old.as_bytes())?;
+        assert!(verify_version(&item.config, &pin, &image).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_immich_keeps_its_live_database_before_any_destructive_step() -> Result<()> {
+        use crate::{deploy::Change, runtime::lifecycle_tests::SANDBOX};
+        use std::fs;
+
+        let (mut item, req, source) = example("immich")?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = runtime::control_dir(root, &item);
+        fs::create_dir_all(&dir)?;
+        let write_model = |source: &[u8]| -> Result<()> {
+            let model: Value = serde_saphyr::from_slice(source)?;
+            fs::write(dir.join("template.yaml"), source)?;
+            fs::write(dir.join("compose.json"), serde_json::to_vec(&model)?)?;
+            Ok(())
+        };
+        write_model(&source)?;
+        check_immich_storage(root, &item)?;
+        let legacy = std::str::from_utf8(&source)?.replace(
+            "database:/var/lib/postgresql]",
+            "database:/var/lib/postgresql/data]",
+        );
+        item.config.template_hash = digest(&legacy);
+        write_model(legacy.as_bytes())?;
+        runtime::save(root, &item)?;
+        let routes = json!({"info.example.org":{"host":"info.example.org","instance":req.id,
+            "target":"172.18.0.2:2283","external":false,"enabled":true}})
+        .to_string();
+        fs::write(root.join("routes.json"), &routes)?;
+        fs::write(root.join("docker.sh"), r#": >"$FIXTURE/calls"; exit 1"#)?;
+        let before = runtime::active(root, &req.id)?.fingerprint()?;
+        SANDBOX
+            .scope(root.into(), async {
+                for result in [
+                    runtime::preview_on(root, &item.config, false).await,
+                    runtime::lifecycle(root, &req.id, Change::Restart).await,
+                    runtime::lifecycle(root, &req.id, Change::Stop).await,
+                    runtime::remove_instance(root, &req.id, &before, false).await,
+                ] {
+                    assert_eq!(
+                        result.unwrap_err().downcast::<Msg>()?.0,
+                        "server.recipe_update.immich_storage"
+                    );
+                }
+                assert_eq!(runtime::active(root, &req.id)?.fingerprint()?, before);
+                assert_eq!(fs::read_to_string(root.join("routes.json"))?, routes);
+                assert!(!root.join("calls").exists());
+                assert!(!dir.parent().unwrap().join("removed").exists());
+                Ok(())
+            })
+            .await
     }
 
     #[tokio::test]

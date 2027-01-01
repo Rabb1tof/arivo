@@ -132,6 +132,7 @@ module.exports = async function nodeRoutes(browser) {
     managed: true,
     sites: [],
     routes: [],
+    route_domains: { 'vpn.test': 'host', 'dashboard.test': 'host', 'shared.test': 'path' },
     running: true,
     traefik_routes: supported,
     dashboard,
@@ -203,6 +204,18 @@ module.exports = async function nodeRoutes(browser) {
       policy: { targets: [{ node: 'local' }], operations: ['node.proxy'], rules: [], mode: 'deny' },
     }));
     await reply('nodes/local/proxy', info);
+    await reply('nodes/local/domains', () => []);
+    await reply('panel/access', () => ({
+      managed: true,
+      local_port: 8733,
+      domains: [generated.rule.host],
+      domain: generated.rule.host,
+      pending: '',
+    }));
+    await reply('panel/domain-catalog', () => ({
+      names: ['vpn.test', 'dashboard.test', 'shared.test', 'unused.test'],
+      zones: [],
+    }));
     await reply('nodes/local/projects', () => [app]);
     await reply('nodes/local/package-requirements', () => ({
       manager: 'apt',
@@ -290,6 +303,8 @@ module.exports = async function nodeRoutes(browser) {
         target_address: last.target_address,
       };
       if (response === 'disconnected') return r.abort('failed');
+      if (response === 'agent-lost')
+        return r.fulfill({ status: 400, json: { state: 'unknown', error: 'Agent disconnected' } });
       return r.fulfill({ json: result });
     });
     await reply('nodes/local/traefik-result', (body) => {
@@ -298,6 +313,41 @@ module.exports = async function nodeRoutes(browser) {
       return response === 'disconnected' ? { state: 'running' } : { state: 'done', result };
     });
 
+    await page.goto(origin + '/#domains/free');
+    await by('.domain-entry[data-host="shared.test"]').waitFor();
+    assert.deepEqual(
+      await by('.domain-entry').evaluateAll((rows) => rows.map((r) => r.dataset.host)),
+      ['shared.test', 'unused.test'],
+    );
+    await press('[data-action=assign-name][data-id="shared.test"]');
+    await field('target').waitFor();
+    assert.equal(await field('target').locator('option[value="@panel"]').count(), 0);
+    await cancel();
+    await page.goto(origin + '/#domains/panel');
+    const choices = async (selector, name = 'savedHost') =>
+      by(selector + ' [name=' + name + ']').evaluate((el) =>
+        Array.from(el.options, (option) => option.value).filter(Boolean),
+      );
+    assert.deepEqual(await choices('[data-form=access-stage]'), ['unused.test']);
+    await page.goto(origin + '/#domains/routes');
+    const service = { id: 'docker:web', name: 'web', kind: 'docker', running: true, manage: true };
+    await page.route(
+      base + 'nodes/local/services',
+      (r) => r.fulfill({ json: { items: [service] } }),
+      {
+        times: 2,
+      },
+    );
+    for (const kind of ['tcp', 'http']) {
+      await press('[data-action=new-route][data-id=' + kind + ']');
+      assert.deepEqual(
+        await choices('dialog[open] [data-form=save-route]', 'saved_domain'),
+        kind === 'tcp' ? ['unused.test'] : ['shared.test', 'unused.test'],
+      );
+      await cancel();
+    }
+    await page.goto(origin + '/#deploy');
+    assert.deepEqual(await choices('#deploy-form'), ['shared.test', 'unused.test']);
     await page.goto(origin + '/#proxy');
     await by('[data-node-rule=internal]').waitFor();
     assert.equal(await by('[data-node-rule=internal] button').count(), 0);
@@ -452,9 +502,12 @@ module.exports = async function nodeRoutes(browser) {
     await send(edit);
     assert.equal(await value.innerText(), address);
     assert.equal(plans.at(-1).change.id, uuid);
+    response = 'agent-lost';
     await send(apply);
     await closeSuccess();
+    response = 'ok';
     assert.equal(writes.length, 3);
+    assert.deepEqual(queries.at(-1), writes[2]);
     assert.equal(writes.at(-1).change.rule.landing, 'beta:dev');
     await page.goto(origin + '/#proxy');
     await route().waitFor();

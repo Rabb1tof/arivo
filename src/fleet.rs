@@ -252,7 +252,9 @@ impl Link {
             });
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = crate::ssh_admin::policy_write(op)
+        let route_write = matches!(op, "traefik-apply" | "traefik-dashboard-set");
+        let mutation = route_write
+            || crate::ssh_admin::policy_write(op)
             || matches!(
                 op,
                 "backup-trim"
@@ -279,7 +281,12 @@ impl Link {
         }
         if mutation || frame.kind == "unknown" {
             ensure!(frame.kind == "result", MissingMutationReply);
-            return serde_json::from_slice(&frame.payload).context(MissingMutationReply);
+            let result: Value =
+                serde_json::from_slice(&frame.payload).context(MissingMutationReply)?;
+            if route_write {
+                ensure!(result.is_object(), MissingMutationReply);
+            }
+            return Ok(result);
         }
         Ok(serde_json::from_slice(&frame.payload)?)
     }
@@ -305,6 +312,31 @@ impl Drop for RemoteLog {
         let _ = self.link.send(self.id, "stop-log", vec![]);
     }
 }
+// The ordinary proxy and infrastructure reads predate the node editor.
+// An observation-only connection retains those reads at both ends.
+fn omit_node_routes(op: &str, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    match op {
+        "proxy" => {
+            fields.remove("route_domains");
+            fields.remove("dashboard");
+        }
+        "monitor-infrastructure" => {
+            if let Some(extra) = fields.remove("route_objects")
+                && let Some(links) = fields.get_mut("links").and_then(Value::as_array_mut)
+            {
+                links.retain(|link| {
+                    extra.get(crate::util::field(link, "from")).is_none()
+                        && extra.get(crate::util::field(link, "to")).is_none()
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Fleet {
     pub fn new(db: Store) -> Self {
         Self {
@@ -788,7 +820,11 @@ impl Fleet {
         }
         let read = Node::read_only(op);
         if read && op != "service-log-export" {
-            return link.request(op, data).await;
+            let mut reply = link.request(op, data).await?;
+            if !d.control || link.operation_protocol < TRAEFIK_PROTOCOL {
+                omit_node_routes(op, &mut reply);
+            }
+            return Ok(reply);
         }
         let mut payload = data.clone();
         if let Some(fields) = payload.as_object_mut() {
@@ -1875,6 +1911,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     tx.send(Frame::rejection(id, &crate::problem::Busy::Node.into())).await?;continue
                 };
                 let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
+                let control=cfg.control;
                 tokio::spawn(async move{
                     let _permit=permit;
                     let result=match serde_json::from_slice::<Value>(&f.payload){
@@ -1910,7 +1947,10 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         Err(e)=>Err(e.into()),
                     };
                     let reply=match result{
-                        Ok(v)=>Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()},
+                        Ok(mut v)=>{
+                            if !control { omit_node_routes(&f.kind, &mut v); }
+                            Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()}
+                        },
                         Err(e) if e.is::<MissingMutationReply>()=>Frame{id,kind:"unknown".into(),error_code:crate::problem::code(&e).into(),..Default::default()},
                         Err(e)=>Frame::rejection(id,&e),
                     };
@@ -2408,6 +2448,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn observation_keeps_existing_fields_without_editor_names_or_edges() {
+        let mut proxy = json!({"engine":"traefik","routes":[],"route_domains":{"vpn.test":"host"},"dashboard":true});
+        omit_node_routes("proxy", &mut proxy);
+        assert_eq!(proxy, json!({"engine":"traefik","routes":[]}));
+        let mut graph = json!({"objects":{"app":{},"service":{}},"route_objects":{"private":{}},
+            "links":[{"from":"app","to":"service"},{"from":"service","to":"private"},{"from":"private","to":"app"}]});
+        omit_node_routes("monitor-infrastructure", &mut graph);
+        assert_eq!(
+            graph,
+            json!({"objects":{"app":{},"service":{}},"links":[{"from":"app","to":"service"}]})
+        );
+    }
+
     #[tokio::test]
     async fn only_lost_mutation_replies_are_uncertain() -> Result<()> {
         let (tx, mut requests) = mpsc::channel(2);
@@ -2429,6 +2483,16 @@ mod tests {
             ("backup-create", "unknown", true),
             ("backup-verify", "drop", true),
             ("backup-trim", "drop", true),
+            ("traefik-apply", "drop", true),
+            ("traefik-apply", "result", true),
+            ("traefik-apply", "null", true),
+            ("traefik-dashboard-set", "drop", true),
+            ("traefik-dashboard-set", "result", true),
+            ("traefik-apply", "error", false),
+            ("traefik-dashboard-set", "error", false),
+            ("traefik-dashboard", "drop", false),
+            ("traefik-plan", "drop", false),
+            ("traefik-result", "drop", false),
             ("package-configure", "drop", true),
             ("package-configure", "error", false),
             ("package-configure-plan", "drop", false),
@@ -2455,8 +2519,12 @@ mod tests {
             if kind != "drop" {
                 answer.send_replace(Frame {
                     id: accepted.id,
-                    kind: kind.into(),
-                    payload: b"explicit refusal".to_vec(),
+                    kind: if kind == "null" { "result" } else { kind }.into(),
+                    payload: if kind == "null" {
+                        b"null".to_vec()
+                    } else {
+                        b"explicit refusal".to_vec()
+                    },
                     error_code: if operation == "deploy" {
                         "unknown_operation".into()
                     } else {

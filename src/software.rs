@@ -287,12 +287,39 @@ pub(crate) fn canonical_repository(image: &str) -> String {
     }
 }
 
+// A former built-in recipe may be available only to the executor. Even
+// without an explicit tag, its version cannot identify the running app.
+// Older agents lack image metadata altogether and keep their original view.
+pub(crate) fn template_app_version(app: &Value, supports_tags: bool) -> Option<&str> {
+    let meta = &app["template_images"];
+    let frozen = supports_tags
+        && meta.is_null()
+        && !matches!(field(app, "template"), "" | "plainstats")
+        && !field(app, "template_hash").is_empty()
+        && !field(&app["runtime"], "release").is_empty();
+    if !frozen && meta["enabled"] != true && !app["image_tag"].is_string() {
+        return None;
+    }
+    let version = field(meta, "app_version");
+    if version.len() > 90 || version.chars().any(char::is_control) {
+        return Some("");
+    }
+    Some(version.trim())
+}
+
+pub(crate) fn app_version(app: &Value, supports_tags: bool) -> &str {
+    template_app_version(app, supports_tags).unwrap_or_else(|| field(app, "version"))
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Component {
     pub kind: String,
     pub name: String,
     pub version: String,
+    /// App versions (including unknown) are independent of the recipe.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub independent_app_version: bool,
     pub source: String,
     pub arch: String,
     pub service: String,
@@ -323,6 +350,18 @@ pub struct Component {
     pub labels: Labels,
 }
 impl Component {
+    pub(crate) fn set_app_version(&mut self, version: &str) {
+        version.clone_into(&mut self.version);
+        self.independent_app_version = self.kind == "app";
+        match self.status.as_str() {
+            "observed" if version.is_empty() => self.status = "unknown".into(),
+            "unknown" if !version.is_empty() && self.checked != Some(0) => {
+                self.status = "observed".into()
+            }
+            _ => {}
+        }
+    }
+
     pub fn describe(&mut self, message: impl Into<Text>) {
         self.detail = self.labels.set("detail", message);
     }
@@ -418,7 +457,39 @@ pub struct Inventory {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warning_keys: Vec<String>,
+    #[serde(deserialize_with = "read_rows")]
     pub rows: Vec<Component>,
+}
+
+// An offline snapshot has no project response to reconcile against. Only
+// a tagged image row is evidence of this workflow on an older snapshot.
+fn read_rows<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Component>, D::Error> {
+    let mut rows = Vec::<Component>::deserialize(input)?;
+    let tagged = rows
+        .iter()
+        .filter(|r| r.kind == "image" && r.template_image_tags)
+        .map(|r| r.project.clone())
+        .collect::<BTreeSet<_>>();
+    if tagged.is_empty() {
+        return Ok(rows);
+    }
+    let mut links = BTreeSet::new();
+    for row in &mut rows {
+        if row.kind == "app"
+            && !row.independent_app_version
+            && !row.version.is_empty()
+            && tagged.contains(&row.project)
+        {
+            links.insert(row.key());
+            row.set_app_version("");
+        }
+    }
+    for row in &mut rows {
+        if row.kind == "service" && links.contains(&row.link) {
+            row.set_app_version("");
+        }
+    }
+    Ok(rows)
 }
 
 impl Inventory {
@@ -547,10 +618,11 @@ impl Inventory {
             .ok_or(crate::language::Msg("server.automation.apps"))?
         {
             let id = field(app, "id");
+            let version = template_app_version(app, server["template_image_tags"] == true);
             let mut row = Component::new(
                 "app",
                 id,
-                field(app, "version"),
+                version.unwrap_or_else(|| field(app, "version")),
                 if !field(app, "repo").is_empty() {
                     "Git"
                 } else {
@@ -559,6 +631,7 @@ impl Inventory {
             );
             row.project = id.into();
             row.managed = true;
+            row.independent_app_version = version.is_some();
             inv.rows.push(row);
             if let Some(template) = app["template"].as_str() {
                 let mut row = Component::new("template", template, field(app, "version"), "");
@@ -616,6 +689,53 @@ pub async fn collect(node: &crate::node::Node) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_selections_and_recipe_versions_are_separate_inventory_rows() -> Result<()> {
+        let apps = json!([
+            {"id":"a:prod","template":"it-tools","image_tag":"latest","version":"catalog-7"},
+            {"id":"b:prod","template":"it-tools","version":"catalog-7",
+             "template_images":{"enabled":true,"selected_tag":"1.0.4"}},
+            {"id":"c:prod","template":"it-tools","version":"catalog-7",
+             "template_images":{"enabled":true,"app_version":"1.0.4"}},
+            {"id":"d:prod","template":"plainstats","version":"3.1.0","template_images":{"enabled":false}},
+            {"id":"e:prod","repo":"git","version":"abc123"},
+            {"id":"f:prod","template":"it-tools","template_hash":"previous","version":"catalog-7",
+             "runtime":{"release":"initial"}}
+        ]);
+        let inventory = |tags| {
+            Inventory::build(
+                &json!({"id":"local","template_image_tags":tags}),
+                Scan::default(),
+                &json!({}),
+                &apps,
+            )
+        };
+        let inv = inventory(true)?;
+        let row = |id: &str, kind: &str| {
+            inv.rows
+                .iter()
+                .find(|r| r.project == id && r.kind == kind)
+                .unwrap()
+        };
+        for id in ["a:prod", "b:prod", "f:prod"] {
+            assert_eq!(row(id, "app").version, "");
+            assert_eq!(row(id, "app").status, "unknown");
+            assert_eq!(row(id, "template").version, "catalog-7");
+        }
+        assert_eq!(row("c:prod", "app").version, "1.0.4");
+        assert_eq!(row("c:prod", "template").version, "catalog-7");
+        assert_eq!(row("d:prod", "app").version, "3.1.0");
+        assert_eq!(row("e:prod", "app").version, "abc123");
+        let legacy = inventory(false)?;
+        let old = legacy
+            .rows
+            .iter()
+            .find(|r| r.project == "f:prod" && r.kind == "app")
+            .unwrap();
+        assert_eq!(old.version, "catalog-7");
+        Ok(())
+    }
+
     #[test]
     fn canonical_hub_aliases_preserve_existing_update_reminder_keys() {
         let mut row = Component::new("image", "db", "17", "postgres:17");

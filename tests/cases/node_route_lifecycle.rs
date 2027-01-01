@@ -2,6 +2,39 @@ use super::*;
 use crate::runtime::lifecycle_tests::{SANDBOX, publish};
 
 #[tokio::test]
+async fn keep_apps_without_live_sites_forgets_panel_and_external_grants_on_disk() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("gateway"), "traefik")?;
+    let mut panel = tests::example(Kind::Http, "panel.example.org", "/", 8731, 0);
+    panel.editor = None;
+    panel.instance = "@panel".into();
+    let dashboard = tests::example(Kind::Dashboard, "dashboard.test", "", 0, 0);
+    let mut relay = tests::example(Kind::Sni, "external.test", "", 9443, 0);
+    relay.editor.as_deref_mut().unwrap().spec.target = format!("grant:{}", Uuid::new_v4());
+    relay.target = "127.0.0.1:29999".into();
+    let mut stopped = tests::example(Kind::Http, "shop.test", "/", 8080, 0);
+    stopped.enabled = false;
+    for keep_stopped in [false, true] {
+        let mut table = Table::from([
+            (panel.host.clone(), panel.clone()),
+            (dashboard.instance.clone(), dashboard.clone()),
+            (relay.instance.clone(), relay.clone()),
+        ]);
+        let mut expected = Table::new();
+        if keep_stopped {
+            expected.insert(stopped.instance.clone(), stopped.clone());
+            table.extend(expected.clone());
+        }
+        validate(&table)?;
+        fs::write(root.join("routes.json"), serde_json::to_vec(&table)?)?;
+        assert!(!routes::preserve_apps(root).await?);
+        assert_eq!(routes::list(root)?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn removing_a_suspended_source_releases_the_shadow_or_path_only_on_commit() -> Result<()> {
     for kind in [Kind::Reality, Kind::Http] {
         let scratch = tempfile::tempdir()?;

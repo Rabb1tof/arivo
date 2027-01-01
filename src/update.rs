@@ -640,7 +640,7 @@ fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate
         // Earlier Config readers reject an explicit tag. The previous app
         // release is still selectable after a binary-only rollback.
         let unsupported = crate::language::Msg("server.installer.rollback_image_tags");
-        crate::runtime::visit_active(root, |item| {
+        let instances = crate::runtime::visit_active(root, |item| {
             ensure!(item.config.image_tag.is_none(), unsupported);
             if !item.config.template.is_empty()
                 && let Some(previous) = &item.runtime.previous
@@ -661,6 +661,11 @@ fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate
             Ok(())
         })
         .map_err(|_| unsupported)?;
+        for id in instances.keys() {
+            if !crate::uninstall::retained_compatible_with_legacy(root, id).unwrap_or(false) {
+                return Err(unsupported);
+            }
+        }
     }
     Ok(guard)
 }

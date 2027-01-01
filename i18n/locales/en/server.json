@@ -1,4 +1,9 @@
 {
+  "server.recipe_update.immich_storage": "This Immich installation may store PostgreSQL data outside its named volume. Before replacing the container, ask the server administrator to export the database and verify a restore to the correct volume.",
+  "server.installer.reinstall_tag": "To reuse these volumes, reinstall tag {tag} first. Then verify a backup and review an update separately.",
+  "server.installer.template_data": "Arivo cannot verify that this template can reuse the saved volumes. Check the original database version and mounts. Restore a tested backup under a new instance name if the layout changed.",
+  "server.recipe_update.catalog_tag_conflict": "The new template cannot keep the selected image tag. You can still review image updates with the installed template.",
+  "server.map.reality": "REALITY website target",
   "server.node_routes.partial": "The routes were removed but revocation is unconfirmed. Refresh the grants and check the local routing service before trying again.",
   "server.dashboard.error": "Traefik reported a configuration error for this resource. Review the affected route under Network → Proxy.",
   "server.node_routes.invalid": "Check the route type, domain, path and ports. Review the rule again.",

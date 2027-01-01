@@ -305,12 +305,15 @@ pub(super) async fn inspect(
                 ) && row["was"] == row["needs"])),
             crate::language::Msg("server.automation.service_change")
         );
-        if p["changed"] == true && p["template_images"]["enabled"] == true {
+        if p["template_images"]["enabled"] == true && p["changed"] == true {
             // Catalog labels can be identical even when the image changes.
             // Both the group and care UI render these two fields.
             let (before, after) = crate::placement::template_images(&p)?;
             p["current"] = json!(before);
             p["next"] = json!(after);
+        } else if p["template_images"]["enabled"] == true {
+            p["current"] = json!(crate::software::app_version(&p, true));
+            p["next"] = json!("");
         }
         return Ok(p);
     }
@@ -321,6 +324,11 @@ pub(super) async fn inspect(
         json!({"id":instance,"refresh":apply,"planned_copy":planned_copy&&!apply}),
     )
     .await
+}
+
+fn option(app: &Value, supports_tags: bool) -> Value {
+    json!({"id":app["id"], "version":crate::software::app_version(app, supports_tags),
+        "method":app["method"], "template":app["template"]})
 }
 
 async fn options(s: &Web) -> Result<Value> {
@@ -341,15 +349,23 @@ async fn options(s: &Web) -> Result<Value> {
             info["error"] = json!(error);
             info["labels"]["error"] = json!(error.presentation());
         } else {
-            match command(s,node,"projects",json!({})).await{
-                Ok(apps)=>info["items"]=json!(apps.as_array().ok_or(Msg("server.wave.missing"))?.iter()
-                    .filter(|app|app["runtime"]["running"]==true&&app["template"]!="plainstats"&&
-                        (app["method"]!="systemd"||!field(app,"repo").is_empty()))
-                    .map(|r|json!({"id":r["id"],"version":r["version"],"method":r["method"],"template":r["template"]})).collect::<Vec<_>>()),
-                Err(_)=>{
-                    let error=Msg("server.wave.instances");
-                    info["error"]=json!(error);
-                    info["labels"]["error"]=json!(error.presentation());
+            match command(s, node, "projects", json!({})).await {
+                Ok(apps) => {
+                    info["items"] = json!(
+                        apps.as_array()
+                            .ok_or(Msg("server.wave.missing"))?
+                            .iter()
+                            .filter(|app| app["runtime"]["running"] == true
+                                && app["template"] != "plainstats"
+                                && (app["method"] != "systemd" || !field(app, "repo").is_empty()))
+                            .map(|app| option(app, host["template_image_tags"] == true))
+                            .collect::<Vec<_>>()
+                    )
+                }
+                Err(_) => {
+                    let error = Msg("server.wave.instances");
+                    info["error"] = json!(error);
+                    info["labels"]["error"] = json!(error.presentation());
                 }
             }
         }
@@ -717,6 +733,23 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_choices_never_identify_a_template_release_as_the_running_app() {
+        let mut app = json!({"id":"tools:prod","method":"compose","template":"it-tools",
+            "version":"catalog-7","image_tag":"latest"});
+        assert_eq!(option(&app, true)["version"], "");
+        app["template_images"] = json!({"enabled":true,"app_version":"1.0.4"});
+        assert_eq!(option(&app, true)["version"], "1.0.4");
+        assert_eq!(
+            option(&json!({"version":"abcdef"}), true)["version"],
+            "abcdef"
+        );
+        let frozen = json!({"id":"tools:prod","template":"it-tools","version":"catalog-7",
+            "template_hash":"previous","runtime":{"release":"initial"}});
+        assert_eq!(option(&frozen, true)["version"], "");
+        assert_eq!(option(&frozen, false)["version"], "catalog-7");
+    }
+
     fn queue() -> Plan {
         Plan {
             id: "test".into(),

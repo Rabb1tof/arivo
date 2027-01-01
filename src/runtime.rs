@@ -839,12 +839,17 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
             .try_exists()?;
     let cfg = if existing {
         resolved = cfg.clone();
-        preserve_template(&active(root, &cfg.id())?, &mut resolved)?;
+        let current = active(root, &cfg.id())?;
+        crate::template_update::check_immich_storage(root, &current)?;
+        preserve_template(&current, &mut resolved)?;
         &resolved
     } else {
         cfg
     };
     cfg.validate()?;
+    if !cfg.domains.is_empty() {
+        crate::routes::check_app_matches(cfg, crate::routes::list(root)?)?;
+    }
     let access = if cfg.repo.is_empty() {
         None
     } else {
@@ -855,6 +860,9 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
     }
     if !cfg.template.is_empty() {
         crate::templates::check_host(cfg)?;
+        if !existing {
+            crate::uninstall::check_reuse(root, cfg, placement)?;
+        }
         let source = crate::recipes::bytes(cfg)?;
         let mut result = crate::compose::preview(&source, cfg)?;
         if !existing && cfg.image_tag.is_some() {
@@ -1806,6 +1814,7 @@ async fn finish_recovery(root: &Path, item: &mut Deployment) -> Result<()> {
 }
 
 async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()> {
+    crate::template_update::check_immich_storage(root, item)?;
     // Withdraw the address while it still belongs to this process. A failed
     // restart must never route to the next tenant of a recycled container IP.
     let id = item.config.id();
@@ -1938,6 +1947,7 @@ async fn transition(
             .is_some_and(|p| p.runtime.publication_pending),
         crate::language::Msg("server.deploy.reconcile")
     );
+    crate::template_update::check_immich_storage(root, &item)?;
     check_launch(root, &item)?;
     if crate::template_tags::catalog_only(&item.config.template).is_none() {
         crate::containers::preflight_images(root, &item).await?;
@@ -2105,6 +2115,7 @@ pub async fn deploy(
     if let Some(previous) = &old
         && !previous.config.template.is_empty()
     {
+        crate::template_update::check_immich_storage(root, previous)?;
         preserve_template(previous, &mut cfg)?;
         ensure!(
             check.is_none(),

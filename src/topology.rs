@@ -6,6 +6,7 @@ use crate::{
     fleet::Fleet,
     language::{Msg, Text},
     node::Node,
+    node_routes::Kind,
     permission::{self, Mode, Policy},
     routes::Route,
     runtime,
@@ -172,6 +173,7 @@ impl Link {
                         | "server.map.route"
                         | "server.map.disabled"
                         | "server.map.sni"
+                        | "server.map.reality"
                         | "server.map.http"
                         | "server.map.depends"
                         | "server.map.hint"
@@ -188,6 +190,10 @@ impl Link {
 #[derive(Serialize, Deserialize, Default)]
 struct Map {
     objects: BTreeMap<String, Object>,
+    // Older hubs ignore these vertices and cannot attach the incident links.
+    // A current hub requires a whole-node proxy grant before merging them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    route_objects: BTreeMap<String, Object>,
     links: BTreeSet<Link>,
     partial: bool,
 }
@@ -201,7 +207,9 @@ impl Map {
         reference: &str,
     ) -> String {
         let id = digest(format!("{kind}\n{owner}\n{key}"))[..32].to_owned();
-        if self.objects.len() >= MAX_LOCAL && !self.objects.contains_key(&id) {
+        if self.objects.len() + self.route_objects.len() >= MAX_LOCAL
+            && !self.objects.contains_key(&id)
+        {
             self.partial = true;
             return id;
         }
@@ -234,8 +242,11 @@ impl Map {
         }
     }
     fn binding(&mut self, owner: &str, caption: Caption, service: &str) -> String {
+        self.binding_for(owner, caption, service, service)
+    }
+    fn binding_for(&mut self, owner: &str, caption: Caption, service: &str, key: &str) -> String {
         let (label, _) = caption.parts();
-        let id = self.object("port", owner, &format!("{service}/{label}"), &label, "");
+        let id = self.object("port", owner, &format!("{key}/{label}"), &label, "");
         if let Some(item) = self.objects.get_mut(&id) {
             item.caption = json!(caption);
         }
@@ -248,12 +259,20 @@ impl Map {
         }
         let domain = self.object("domain", owner, &r.host, &r.host, &r.host);
         let caption = Caption::Proxy {
-            host: r.host.clone(),
+            host: match r.editor.as_deref() {
+                Some(e) if e.spec.kind == Kind::Http => format!("{}{}", r.host, e.spec.path),
+                _ => r.host.clone(),
+            },
             engine: if r.external { "external" } else { engine }.into(),
         };
         // A proxy vertex represents one route. Sharing it across hosts would
         // incorrectly mark unrelated sites as affected by a service stop.
-        let proxy = self.object("proxy", owner, &r.host, &caption.parts().0, "");
+        let key = if r.editor.is_some() {
+            format!("{}/{}", r.instance, r.host)
+        } else {
+            r.host.clone()
+        };
+        let proxy = self.object("proxy", owner, &key, &caption.parts().0, "");
         if let Some(item) = self.objects.get_mut(&proxy) {
             item.caption = json!(caption);
         }
@@ -444,14 +463,19 @@ fn frozen(root: &Path, app: &Deployment) -> Result<(Value, Value)> {
     Ok((model, original))
 }
 
+struct AppServices {
+    primary: String,
+    paths: BTreeMap<String, (u16, String)>,
+}
+
 fn add_app(
     g: &mut Map,
     app: &Deployment,
     stack: Option<(Value, Value)>,
     docker: &Value,
-    paths: &[Route],
+    paths: &[&Route],
     engine: &str,
-) {
+) -> AppServices {
     let c = &app.config;
     let owner = c.id();
     let id = g.object("instance", &owner, &owner, &owner, &owner);
@@ -554,6 +578,17 @@ fn add_app(
             primary,
         );
     }
+    let app_services = AppServices {
+        primary: primary.clone(),
+        paths: c
+            .paths
+            .iter()
+            .filter_map(|p| {
+                let service = services.get(&p.service)?;
+                Some((p.prefix.clone(), (p.port, service.clone())))
+            })
+            .collect(),
+    };
     for r in paths
         .iter()
         .filter(|r| crate::bindings::belongs_to(r, &owner))
@@ -568,15 +603,13 @@ fn add_app(
         }
         let target = g.binding(&owner, Caption::App(port), primary);
         g.route(&owner, r, engine, &target);
-        for p in &c.paths {
-            if r.paths.contains_key(&p.prefix)
-                && let Some(service) = services.get(&p.service)
-            {
+        for prefix in r.paths.keys() {
+            if let Some((port, service)) = app_services.paths.get(prefix) {
                 let key = g.binding(
                     &owner,
                     Caption::Path {
-                        port: p.port,
-                        prefix: p.prefix.clone(),
+                        port: *port,
+                        prefix: prefix.clone(),
                     },
                     service,
                 );
@@ -584,16 +617,133 @@ fn add_app(
             }
         }
     }
+    app_services
 }
+
+fn editor_routes(
+    g: &mut Map,
+    root: &Path,
+    paths: &BTreeMap<String, Route>,
+    apps: &BTreeMap<String, AppServices>,
+) {
+    let mut rules = paths
+        .values()
+        .filter_map(|r| {
+            let rule = r.editor.as_deref()?;
+            (rule.spec.enabled && !rule.spec.target.is_empty()).then_some((r, rule))
+        })
+        .peekable();
+    if rules.peek().is_none() {
+        return;
+    }
+    let base = g.objects.keys().cloned().collect::<BTreeSet<_>>();
+    let grants = crate::route_guard::load(root).unwrap_or_default();
+    for (r, rule) in rules {
+        let spec = &rule.spec;
+        let (owner, service, caption) = if let Some(app) = spec.target.strip_prefix("app:") {
+            let Some(services) = apps.get(app) else {
+                g.partial = true;
+                continue;
+            };
+            (app, services.primary.clone(), Caption::App(spec.port))
+        } else {
+            let Some(grant) = spec
+                .target
+                .strip_prefix("grant:")
+                .and_then(|id| grants.get(id))
+                .filter(|v| {
+                    v.port == spec.port
+                        && v.protocol == spec.protocol()
+                        && (spec.kind != Kind::Reality || v.is_xray())
+                        && (!r.enabled || r.target == format!("127.0.0.1:{}", v.listen))
+                })
+            else {
+                g.partial = true;
+                continue;
+            };
+            let target = &grant.target;
+            let Ok((_, name)) = crate::broker::unit(target) else {
+                g.partial = true;
+                continue;
+            };
+            let service = g.object("service", "", target, name, target);
+            ("", service, Caption::Unit(spec.port))
+        };
+        let caption = if matches!(spec.kind, Kind::Tcp | Kind::Udp) {
+            Caption::Forward {
+                udp: spec.kind == Kind::Udp,
+                host: spec.listen,
+                target: spec.port,
+                public: true,
+            }
+        } else {
+            caption
+        };
+        // The same Xray client port can have different websites per SNI.
+        // Route-specific vertices prevent one website affecting every name.
+        let port = g.binding_for(
+            owner,
+            caption,
+            &service,
+            &format!("{}/{service}", r.instance),
+        );
+        g.route(owner, r, "traefik", &port);
+        if spec.kind == Kind::Reality {
+            let (Some(origin), Some(landing)) = (&rule.origin, apps.get(&spec.landing)) else {
+                g.partial = true;
+                continue;
+            };
+            let website = g.binding_for(
+                &spec.landing,
+                Caption::Path {
+                    port: origin.address.port(),
+                    prefix: "HTTPS".into(),
+                },
+                &landing.primary,
+                &format!("{}/{}", r.instance, landing.primary),
+            );
+            g.connect(&port, &website, "confirmed", Msg("server.map.reality"));
+            // The private HTTPS router also forwards the landing's Compose paths.
+            for prefix in origin.paths.keys() {
+                let Some((port, service)) = landing.paths.get(prefix) else {
+                    g.partial = true;
+                    continue;
+                };
+                let path = g.binding_for(
+                    &spec.landing,
+                    Caption::Path {
+                        port: *port,
+                        prefix: prefix.clone(),
+                    },
+                    service,
+                    &format!("{}/{service}", r.instance),
+                );
+                g.connect(&website, &path, "confirmed", Msg("server.map.http"));
+            }
+        }
+    }
+    g.route_objects = g
+        .objects
+        .extract_if(.., |id, _| !base.contains(id))
+        .collect();
+}
+
 pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
     let mut g = Map {
         partial: docker.is_null() || docker["partial"] == true,
         ..Default::default()
     };
     let docker = docker.get("items").unwrap_or(docker);
-    let paths = crate::routes::list(root)?.into_values().collect::<Vec<_>>();
+    let table = crate::routes::list(root)?;
+    let hidden = crate::node_routes::shadows(&table);
+    let paths = table
+        .iter()
+        .filter(|(key, r)| r.editor.is_none() && !hidden.contains(key.as_str()))
+        .map(|(_, r)| r)
+        .collect::<Vec<_>>();
     let engine = crate::gateway::engine(root)?.as_str();
     let active = runtime::deployment_index(root)?;
+    let mut apps = BTreeMap::new();
     for (id, fingerprint) in active {
         let Some(expected) = fingerprint else {
             continue;
@@ -610,7 +760,7 @@ pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
         let stack = (app.config.method == Method::Compose)
             .then(|| frozen(root, &app).ok())
             .flatten();
-        add_app(&mut g, &app, stack, docker, &paths, engine);
+        apps.insert(id, add_app(&mut g, &app, stack, docker, &paths, engine));
     }
     for r in &paths {
         if !crate::bindings::custom(r) {
@@ -626,6 +776,9 @@ pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
             let id = g.binding("", Caption::Unit(port), &service);
             g.route("", r, engine, &id);
         }
+    }
+    if engine == "traefik" {
+        editor_routes(&mut g, root, &table, &apps);
     }
     Ok(json!(g))
 }
@@ -657,7 +810,7 @@ pub(crate) async fn local(node: &Node) -> Result<Value> {
     Ok(json!(g))
 }
 
-fn allowed(policy: Option<&Policy>, node: &str, object: &Object) -> bool {
+fn allowed(policy: Option<&Policy>, node: &str, object: &Object, editor: bool) -> bool {
     let Some(p) = policy else { return true };
     if !p.permits(node, &object.owner) {
         return false;
@@ -667,6 +820,18 @@ fn allowed(policy: Option<&Policy>, node: &str, object: &Object) -> bool {
     };
     if p.mode_for(read, node, &object.owner) != Mode::Allow {
         return false;
+    }
+    if editor {
+        let Some(proxy) = permission::lookup("node", "proxy") else {
+            return false;
+        };
+        if !p.permits(node, "")
+            || p.mode_for(read, node, "") != Mode::Allow
+            || p.mode_for(proxy, node, "") != Mode::Allow
+            || p.mode_for(proxy, node, &object.owner) != Mode::Allow
+        {
+            return false;
+        }
     }
     // An explicit exception (including a per-project one) must not be
     // circumvented by reading the same object on a different screen.
@@ -681,7 +846,9 @@ fn allowed(policy: Option<&Policy>, node: &str, object: &Object) -> bool {
     p.rules.iter().all(|rule| {
         rule.node != node
             || rule.mode == Mode::Allow
-            || (!rule.resource.is_empty() && rule.resource != object.owner)
+            || (!rule.resource.is_empty()
+                && rule.resource != object.owner
+                && !(area == "services" && rule.resource == object.reference))
             || (rule.operation != format!("node.{area}")
                 && (object.kind != "proxy" || rule.operation != "node.domains")
                 && (object.owner.is_empty() || rule.operation != "node.projects"))
@@ -693,9 +860,15 @@ impl Map {
             || groups.iter().any(|p| p.permits(node, ""));
         self.partial |= local.partial && unrestricted;
         let mut local_ids = BTreeMap::new();
-        for (key, mut item) in local.objects {
-            if !allowed(policy, node, &item)
-                && !groups.iter().any(|p| allowed(Some(p), node, &item))
+        for ((key, mut item), editor) in local
+            .objects
+            .into_iter()
+            .map(|row| (row, false))
+            .chain(local.route_objects.into_iter().map(|row| (row, true)))
+        {
+            if local_ids.contains_key(&key)
+                || (!allowed(policy, node, &item, editor)
+                    && !groups.iter().any(|p| allowed(Some(p), node, &item, editor)))
             {
                 continue;
             }
@@ -1050,6 +1223,205 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+
+    #[test]
+    fn editor_graph_tracks_the_client_port_and_separate_website_with_node_access() -> Result<()> {
+        use crate::node_routes::tests::example;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("gateway"), "traefik")?;
+        let mut docker = Vec::new();
+        for (project, port) in [("vpn", 2053), ("shop", 8080), ("second", 8081)] {
+            let mut app = shop()?;
+            app.config.project = project.into();
+            app.config.port = port;
+            app.config.ports.clear();
+            app.runtime.primary = Some(format!("docker:{project}"));
+            app.runtime.targets = vec![format!("docker:{project}")];
+            let mut model = json!({"services":{"web":{}}});
+            if project == "shop" {
+                app.runtime.targets.push("docker:job-1".into());
+                model["services"]["worker"] = json!({});
+                docker
+                    .push(json!({"stack":app.config.runtime(),"service":"worker","name":"job-1"}));
+            } else {
+                app.config.domains.clear();
+                app.config.paths.clear();
+            }
+            let base = runtime::control_dir(root, &app);
+            fs::create_dir_all(&base)?;
+            fs::write(
+                base.parent().unwrap().join("active.json"),
+                serde_json::to_vec(&app)?,
+            )?;
+            fs::write(base.join("compose.json"), serde_json::to_vec(&model)?)?;
+        }
+        let mut site = example(Kind::Http, "shop.test", "/", 8080, 0);
+        site.editor = None;
+        site.instance = "shop:prod".into();
+        site.paths.insert("/api".into(), "172.20.0.5:8001".into());
+        let mut managed = example(Kind::Reality, "shop.test", "", 9443, 0);
+        let editor = managed.editor.as_mut().unwrap();
+        editor.shadow = site.instance.clone();
+        editor.origin.as_mut().unwrap().paths = site.paths.clone();
+        let mut other = example(Kind::Reality, "second.test", "", 9443, 0);
+        let editor = other.editor.as_mut().unwrap();
+        editor.spec.landing = "second:prod".into();
+        editor.origin.as_mut().unwrap().address.set_port(31002);
+        let mut disabled = example(Kind::Sni, "off.test", "", 8080, 0);
+        disabled.editor.as_mut().unwrap().spec.enabled = false;
+        disabled.enabled = false;
+        let mut table = BTreeMap::from([(site.host.clone(), site)]);
+        for route in [
+            managed,
+            other,
+            disabled,
+            example(Kind::Udp, "", "", 8888, 8443),
+        ] {
+            table.insert(route.instance.clone(), route);
+        }
+        fs::write(root.join("routes.json"), serde_json::to_vec(&table)?)?;
+        let raw = executor(root, &Value::Array(docker))?;
+        assert_eq!(raw["partial"], false);
+        assert!(!raw.to_string().contains("172.20.0.5"));
+        let policy_for = |zones: Value, target: Value| -> Result<Policy> {
+            let mut policy: Policy = serde_json::from_value(
+                json!({"targets":[target],"zones":zones,"rights":["read"]}),
+            )?;
+            policy.prepare(&json!([{"id":"local"}]))?;
+            Ok(policy)
+        };
+        let whole = json!({"node":"local"});
+        let areas = json!(["infrastructure", "network"]);
+        let grant = policy_for(areas.clone(), whole.clone())?;
+        let limited = policy_for(json!(["infrastructure"]), whole)?;
+        let project = policy_for(areas, json!({"node":"local","project":"vpn"}))?;
+        let mut hidden = Map::default();
+        hidden.merge(
+            "local",
+            serde_json::from_value(raw.clone())?,
+            Some(&limited),
+            &[&project],
+        );
+        assert!(
+            hidden
+                .objects
+                .values()
+                .all(|v| !matches!(v.kind.as_str(), "port" | "domain" | "proxy"))
+        );
+        let mut map = Map::default();
+        map.merge("local", serde_json::from_value(raw)?, Some(&grant), &[]);
+        let domains = |service: &str| -> Result<BTreeSet<String>> {
+            let id = map.select("local", service, "service").unwrap();
+            let impact = map.impact(id)?;
+            Ok(impact["affected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["kind"] == "domain")
+                .map(|v| field(v, "label").to_owned())
+                .collect())
+        };
+        assert_eq!(
+            domains("docker:vpn")?,
+            BTreeSet::from(["shop.test".into(), "second.test".into()])
+        );
+        assert_eq!(
+            domains("docker:shop")?,
+            BTreeSet::from(["shop.test".into()])
+        );
+        assert_eq!(
+            domains("docker:job-1")?,
+            BTreeSet::from(["shop.test".into()])
+        );
+        assert!(map.links.iter().any(|link| {
+            link.reason_key == "server.map.http"
+                && map.objects[&link.from].label == "TCP 31001 · HTTPS"
+                && map.objects[&link.to].label == "TCP 8001 · /api"
+        }));
+        assert_eq!(
+            domains("docker:second")?,
+            BTreeSet::from(["second.test".into()])
+        );
+        assert_eq!(
+            map.links
+                .iter()
+                .filter(|l| l.reason_key == "server.map.sni")
+                .count(),
+            2
+        );
+        for link in &map.links {
+            let (a, b) = (&map.objects[&link.from], &map.objects[&link.to]);
+            if a.kind == "proxy" {
+                assert_eq!(link.reason_key, "server.map.sni");
+                assert!(b.label.starts_with("TCP 9443 ") && b.owner == "vpn:prod");
+            }
+            if link.reason_key == "server.map.reality" {
+                assert!(a.label.starts_with("TCP 9443 ") && b.label.ends_with("HTTPS"));
+            }
+        }
+        assert!(
+            map.objects
+                .values()
+                .any(|v| v.label.starts_with("UDP 8443 → 8888"))
+        );
+        assert!(
+            !map.objects
+                .values()
+                .any(|v| v.label.contains("2053") || v.label.contains("off.test"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_graph_uses_the_granted_destination_without_exporting_private_addresses()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = uuid::Uuid::new_v4().to_string();
+        fs::write(root.join("gateway"), "traefik")?;
+        let mut route = crate::node_routes::tests::example(Kind::Sni, "vpn.test", "", 9443, 0);
+        route.editor.as_mut().unwrap().spec.target = format!("grant:{id}");
+        route.target = "127.0.0.1:29123".into();
+        fs::write(
+            root.join("routes.json"),
+            serde_json::to_vec(&BTreeMap::from([(route.instance.clone(), route)]))?,
+        )?;
+        let missing = executor(root, &json!([]))?;
+        assert_eq!(missing["partial"], true);
+        assert!(!missing.to_string().contains("vpn.test"));
+        let grants = json!({ (id.clone()): {
+            "id":id,"target":"systemd:example.service","protocol":"tcp","port":9443,"listen":29123,
+            "group":"/system.slice/example.service","container":null,"executable":digest("example"),"xray":false
+        }});
+        crate::util::write_atomic(
+            &root.join("route-grants.json"),
+            serde_json::to_vec(&grants)?,
+            0o600,
+        )?;
+        let raw = executor(root, &json!([]))?;
+        for secret in ["127.0.0.1", "TCP 29123", "/system.slice", &id] {
+            assert!(!raw.to_string().contains(secret));
+        }
+        let mut map = Map::default();
+        map.merge("local", serde_json::from_value(raw)?, None, &[]);
+        let service = map
+            .select("local", "systemd:example.service", "service")
+            .unwrap();
+        assert!(
+            map.links
+                .iter()
+                .any(|l| l.to == service && map.objects[&l.from].label.starts_with("TCP 9443 "))
+        );
+        assert!(
+            map.impact(service)?["affected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["label"] == "vpn.test")
+        );
+        Ok(())
     }
 
     #[test]

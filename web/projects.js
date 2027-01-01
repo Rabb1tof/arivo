@@ -60,14 +60,28 @@ export const methods = {
   systemd: phrase('project.native'),
 };
 const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
-const selectedVersion = (p, format) =>
-  p.runtime?.recovery === 'replace'
-    ? phrase('project.version_unknown')
-    : p.template_images?.enabled
-      ? p.template_images.app_version || phrase('fleet.unknown')
-      : format
-        ? format(p.version)
-        : p.version;
+const frozenRecipe = (p) =>
+  !p.template_images &&
+  p.template &&
+  p.template !== 'plainstats' &&
+  p.template_hash &&
+  p.runtime?.release &&
+  accessNode(state.node)?.template_image_tags === true;
+const usesTemplateImages = (p) =>
+  p.template_images?.enabled === true || typeof p.image_tag === 'string' || frozenRecipe(p);
+function selectedVersion(p, format) {
+  if (p.runtime?.recovery === 'replace') return phrase('project.version_unknown');
+  if (usesTemplateImages(p)) {
+    const version = p.template_images?.app_version;
+    return typeof version === 'string' &&
+      version.length <= 90 &&
+      !/\p{Cc}/u.test(version) &&
+      version.trim()
+      ? version.trim()
+      : phrase('fleet.unknown');
+  }
+  return format ? format(p.version) : p.version;
+}
 const route = (p) =>
   addresses(p)[0] ||
   (p.direct && p.local_port && !p.publish
@@ -329,7 +343,7 @@ function control(p, last) {
       p.template && p.template !== 'plainstats' && state.accessVersion >= 3
         ? primary(
             'recipe-review',
-            phrase(p.template_images?.enabled ? 'release.check' : 'action.update'),
+            phrase(usesTemplateImages(p) ? 'release.check' : 'action.update'),
             'rotate',
             id,
           )
@@ -407,14 +421,7 @@ export async function project(signal) {
   if (state.route === 'project-metrics') return metrics(p, top, signal);
   const recovering = instanceState(p) === 'recovery';
   const showImages = !recovering && instanceState(p) !== 'unknown';
-  const frozen =
-    showImages &&
-    p.template &&
-    p.template !== 'plainstats' &&
-    p.template_hash &&
-    p.runtime.release &&
-    !p.template_images &&
-    accessNode(node)?.template_image_tags === true;
+  const frozen = showImages && frozenRecipe(p);
   const [gateway, safety, details] = await Promise.all([
     serverProxy(signal),
     readProtection(p, state.node, signal),
@@ -440,7 +447,7 @@ export async function project(signal) {
                 ? html`<span data-frozen-version>${phrase('fleet.unknown')}</span>`
                 : selectedVersion(p, reference),
             ],
-            ...(showImages && (frozen || p.template_images?.enabled) && p.version
+            ...(showImages && usesTemplateImages(p) && p.version
               ? [[phrase('template_tag.recipe'), p.version]]
               : []),
             [

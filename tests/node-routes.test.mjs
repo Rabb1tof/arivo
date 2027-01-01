@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { inventory, reservedNames } from '../web/catalog.js';
 import { checkedPlan, grantChange, routeDraft, routeTargets } from '../web/node-routes.js';
 
 const managed = 'gateway:prod',
@@ -77,6 +78,25 @@ const plan = {
   target_address: '172.17.0.1:31001',
   change: save(routeDraft(view, reality)),
 };
+test('free domains distinguish host reservations from paths and preserve existing owners', () => {
+  const book = { names: ['vpn.test', 'dash.test', 'api.test', 'old.test', 'free.test'] };
+  const routes = [{ host: 'old.test', enabled: true }];
+  const proxy = {
+    routes,
+    route_domains: { 'vpn.test': 'host', 'dash.test': 'host', 'api.test': 'path' },
+  };
+  const free = (gateway) =>
+    inventory(book, [], [], null, gateway)
+      .filter((r) => r.kind === 'free')
+      .map((r) => r.host);
+  assert.deepEqual(free(proxy), ['api.test', 'free.test']);
+  assert(reservedNames(proxy, true).has('api.test'));
+  const site = { id: landing, domains: ['vpn.test'], runtime: { running: true } };
+  assert.equal(inventory(book, [site], [], null, proxy)[0].instance, landing);
+  assert.deepEqual(free({ routes }), ['vpn.test', 'dash.test', 'api.test', 'free.test']);
+  assert.deepEqual(free(null), book.names);
+});
+
 test('image and landing choices use project identities and private ports on this node only', () => {
   assert.deepEqual(
     routeTargets(view, 'reality').map((t) => [t.id, t.ports]),

@@ -224,7 +224,7 @@
   "cli.removal.preserve_sites": "Only unmodified UFW rules added by Arivo for panel access will be removed. Site and app rules will be kept.",
   "cli.removal.remove_rules": "Only unchanged UFW rules added by Arivo will be removed.",
   "cli.removal.system": "The service, panel or agent, sign-in settings, history, keys and local Arivo backups will be deleted.",
-  "cli.removal.keep": "Applications, their data and their routes will be kept.",
+  "cli.removal.keep": "Applications, their data and application routes will be kept. Arivo will disable the Traefik Dashboard and remove routing permissions for external services and all rules that use them.",
   "cli.removal.purge": "Arivo applications and their data will be permanently deleted. To keep them, use --keep-apps.",
   "cli.removal.volume": "  Volume {vol}",
   "cli.removal.untouched": "Unrelated services, files in /srv/arivo/sources and other VPSs will stay unchanged.",

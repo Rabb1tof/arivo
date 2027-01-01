@@ -65,6 +65,8 @@ For a new installation, inspect `catalog_tag`, `latest` and `services` inside `t
 
 For an existing instance, compare `template_images.selected_tag` and `template_images.app_digest` with `tag_offers` from `project-version` or a catalog comparison. If `tag_offers.incomplete` is `true`, the registry check may have missed a version. Call `node_template_plan` with the server in `node`, the instance in `id` and the chosen tag in `image_tag`. Never substitute an empty tag, a repository URL or a digest for the tag.
 
+If a newer recipe cannot keep the selected tag, the catalog comparison shows a blocker. Offers still refer to the installed recipe. If the comparison sets `tag_offers.moved` to `true`, request a separate plan with the same tag to review new images behind it.
+
 Check `proposed_tag`, `services`, `selection_only` and `blocked`. Send `node_template_apply` only for an unblocked change. Copy `plan` and `expires` into `approval` and set `confirm` to `true`. When the corresponding checks require it, explicitly approve `major`, `unknown_version` or `reviewed_legacy` in that object.
 
 Delegated tagged deployment requires `preview` and `deploy` under one grant. For every delegated `template-apply`, the same grant must allow reading `template-plan` on that server and instance. Template restrictions and local policy still apply. The owner reviews the requested images and decides whether to approve.

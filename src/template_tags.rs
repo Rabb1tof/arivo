@@ -80,6 +80,23 @@ pub(crate) fn group(id: &str) -> &'static [&'static str] {
     }
 }
 
+// These recipes own a database or require a specific upgrade path for
+// persistent application data, even when installed without a tag override.
+pub(crate) fn protects_data(id: &str) -> bool {
+    matches!(
+        id,
+        "postgres"
+            | "mariadb"
+            | "redis"
+            | "nextcloud"
+            | "immich"
+            | "n8n"
+            | "wordpress"
+            | "umami"
+            | "uptime-kuma"
+    )
+}
+
 pub(crate) fn coupled(id: &str, service: &str) -> bool {
     group(id).contains(&service)
 }
@@ -99,14 +116,26 @@ fn reference<'a>(model: &'a Value, service: &str) -> Option<(&'a str, &'a str)> 
 // On a standalone database the app image itself owns the persistent data.
 // In particular, PostgreSQL 18 moved its versioned data under a parent mount.
 fn storage_matches(id: &str, model: &Value, tag: &str) -> bool {
-    let app = &model["services"]["app"];
+    !matches!(id, "postgres" | "mariadb" | "redis")
+        || release(tag)
+            .is_some_and(|v| database_mount(id, &model["services"]["app"], v.number.0).is_some())
+}
+
+pub(crate) fn database_mount(id: &str, service: &Value, major: u64) -> Option<&'static str> {
     let path = match id {
         "postgres" => {
-            let Some(v) = release(tag) else { return false };
-            if app["environment"].get("PGDATA").is_some() {
-                return false;
+            let env = &service["environment"];
+            if env.get("PGDATA").is_some()
+                || env.as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| s == "PGDATA" || s.starts_with("PGDATA="))
+                })
+            {
+                return None;
             }
-            if v.number.0 >= 18 {
+            if major >= 18 {
                 "/var/lib/postgresql"
             } else {
                 "/var/lib/postgresql/data"
@@ -114,17 +143,15 @@ fn storage_matches(id: &str, model: &Value, tag: &str) -> bool {
         }
         "mariadb" => "/var/lib/mysql",
         "redis" => "/data",
-        _ => return true,
+        _ => return None,
     };
-    known(tag)
-        && app["volumes"].as_array().is_some_and(|volumes| {
-            volumes.iter().filter_map(Value::as_str).any(|mount| {
-                mount
-                    .strip_suffix(":rw")
-                    .unwrap_or(mount)
-                    .split_once(':')
-                    .is_some_and(|(volume, target)| !volume.is_empty() && target == path)
-            })
+    service["volumes"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|mount| {
+            let (volume, target) = mount.strip_suffix(":rw").unwrap_or(mount).split_once(':')?;
+            (!volume.is_empty() && target == path).then_some(path)
         })
 }
 
@@ -603,6 +630,11 @@ mod tests {
         let mut model = json!({"services":{"app":{"image":"postgres:18.1-alpine","volumes":["db:/var/lib/postgresql/data"]}}});
         assert!(apply("postgres", &mut model, "18.2-alpine").is_err());
         model["services"]["app"]["volumes"] = json!(["db:/var/lib/postgresql:rw"]);
+        for overrides in [json!({"PGDATA":"/outside"}), json!(["PGDATA=/outside"])] {
+            let mut custom = model.clone();
+            custom["services"]["app"]["environment"] = overrides;
+            assert!(apply("postgres", &mut custom, "18.2-alpine").is_err());
+        }
         apply("postgres", &mut model, "18.2-alpine")?;
         assert_eq!(model["services"]["app"]["image"], "postgres:18.2-alpine");
         Ok(())

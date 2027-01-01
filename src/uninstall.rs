@@ -86,7 +86,68 @@ struct Retained {
     volumes: BTreeMap<String, String>,
     pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_data: Option<TemplateData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     removal: Option<recovery::Receipt>,
+}
+
+// A reinstall with retained volumes is not a fresh database. Keep only the
+// previous application tag and a digest of the storage contract. No rendered
+// environment, credentials, command lines or application keys are retained.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateData {
+    tag: String,
+    storage: String,
+}
+
+const RETAINED_DATA: crate::language::Msg = crate::language::Msg("server.installer.template_data");
+
+impl TemplateData {
+    fn from_source(cfg: &Config, source: &[u8]) -> Result<Self> {
+        let template = &cfg.template;
+        let mut model: Value = serde_saphyr::from_slice(source)?;
+        if let Some(tag) = &cfg.image_tag {
+            crate::template_tags::apply(template, &mut model, tag)?;
+        }
+        crate::template_tags::check_group(template, &model)?;
+        model
+            .as_object_mut()
+            .ok_or(RETAINED_DATA)?
+            .remove("x-arivo");
+        // Compare the unrendered recipe, including database images, PGDATA
+        // and startup arguments. A manual reinstall has no verified upgrade
+        // backup, even if a newer tag would otherwise be compatible.
+        let meta = crate::template_tags::metadata(template, source, cfg.image_tag.as_deref())?;
+        let tag = crate::util::text(&meta, "selected_tag")?;
+        crate::template_tags::validate_tag(tag)?;
+        Ok(Self {
+            tag: tag.to_owned(),
+            storage: crate::util::digest(serde_json::to_vec(&model)?),
+        })
+    }
+
+    fn check(&self, cfg: &Config) -> Result<()> {
+        let next = Self::from_source(cfg, &crate::recipes::bytes(cfg)?)?;
+        crate::template_tags::validate_tag(&self.tag)?;
+        ensure!(
+            self.tag == next.tag,
+            crate::language::Text {
+                key: "server.installer.reinstall_tag",
+                args: serde_json::json!({"tag":self.tag}),
+            }
+        );
+        ensure!(self.storage == next.storage, RETAINED_DATA);
+        Ok(())
+    }
+}
+
+pub(crate) fn retained_compatible_with_legacy(root: &Path, id: &str) -> Result<bool> {
+    let path = crate::runtime::state_dir(root, id).join("retained.json");
+    Ok(!regular(&path)?
+        || Retained::read(&path, &workload_id(id))?
+            .template_data
+            .is_none())
 }
 
 impl Retained {
@@ -121,6 +182,12 @@ impl Retained {
                 && cfg.template == self.template,
             crate::language::Msg("server.installer.retained")
         );
+        if !self.volumes.is_empty() && crate::template_tags::protects_data(&self.template) {
+            self.template_data
+                .as_ref()
+                .ok_or(RETAINED_DATA)?
+                .check(cfg)?;
+        }
         Ok(())
     }
 }
@@ -172,6 +239,15 @@ pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<
                         && old.config.template == cfg.template,
                     crate::language::Msg("server.installer.name")
                 );
+                if crate::template_tags::protects_data(&old.config.template) {
+                    ensure!(
+                        !old.config.template_hash.is_empty()
+                            || entry.path().join("template.yaml").try_exists()?,
+                        RETAINED_DATA
+                    );
+                    let source = crate::runtime::frozen_compose(root, &old)?;
+                    TemplateData::from_source(&old.config, &source)?.check(cfg)?;
+                }
             }
         }
     }
@@ -1319,6 +1395,17 @@ impl Removal {
             None
         };
         let objects = Objects::discover(&apps, Some((item, purge))).await?;
+        let template_data = if !purge
+            && !objects.volume_stamps.is_empty()
+            && crate::template_tags::protects_data(&item.config.template)
+            && (!item.config.template_hash.is_empty()
+                || control.join("template.yaml").try_exists()?)
+        {
+            let source = crate::runtime::frozen_compose(root, item)?;
+            Some(TemplateData::from_source(&item.config, &source)?)
+        } else {
+            None
+        };
         let retained = Retained {
             id: item.config.id(),
             method,
@@ -1326,6 +1413,7 @@ impl Removal {
             uid,
             work,
             volumes: objects.volume_stamps.clone(),
+            template_data,
             pending: true,
             removal: None,
         };
@@ -1601,6 +1689,9 @@ pub(crate) async fn remove_instance(
     delete_data: Option<bool>,
 ) -> Result<Value> {
     require_reconciled(&crate::runtime::state_dir(root, &item.config.id()))?;
+    if !delete_data.unwrap_or(false) {
+        crate::template_update::check_immich_storage(root, item)?;
+    }
     let mut plan = Removal::prepare(root, item, delete_data.unwrap_or(false)).await?;
     if delete_data.is_none() {
         ensure!(
@@ -2070,7 +2161,8 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         }
         panel_container("clean").await?;
     }
-    remove_gateway(keep, root).await?;
+    // Never leave a running redirect without the state needed to manage it.
+    remove_gateway(keep_gateway, root).await?;
     if !keep {
         objects.purge().await?;
         for (key, app) in &apps {

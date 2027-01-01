@@ -77,6 +77,24 @@ pub fn describe(all: &BTreeMap<String, Route>) -> Vec<Value> {
         .collect()
 }
 
+// Report only how much of a name the node editor reserves. An unavailable
+// backend still owns its rule. A path can share a site, but not a panel name.
+pub(crate) fn route_domains(all: &BTreeMap<String, Route>) -> BTreeMap<&str, &'static str> {
+    let mut names = BTreeMap::new();
+    for editor in all.values().filter_map(|r| r.editor.as_deref()) {
+        let spec = &editor.spec;
+        if !spec.enabled || spec.host.is_empty() {
+            continue;
+        }
+        if spec.kind == crate::node_routes::Kind::Http && spec.path != "/" {
+            names.entry(spec.host.as_str()).or_insert("path");
+        } else {
+            names.insert(spec.host.as_str(), "host");
+        }
+    }
+    names
+}
+
 pub(crate) fn validate_target_port(port: u16) -> Result<()> {
     ensure!(
         port > 0
@@ -505,6 +523,40 @@ pub async fn park(root: &Path, target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_domain_reservations_follow_enabled_rules_without_sharing_destinations() {
+        use crate::node_routes::{Kind, tests::example};
+        let mut offline = example(Kind::Sni, "vpn.test", "", 9443, 0);
+        offline.enabled = false;
+        let mut parked = example(Kind::Sni, "parked.test", "", 9443, 0);
+        parked.enabled = false;
+        parked.editor.as_mut().unwrap().spec.enabled = false;
+        let routes = BTreeMap::from([
+            ("a".into(), example(Kind::Http, "one.test", "/", 8080, 0)),
+            ("b".into(), example(Kind::Http, "one.test", "/api", 8081, 0)),
+            (
+                "c".into(),
+                example(Kind::Http, "other.test", "/ws", 8082, 0),
+            ),
+            ("d".into(), example(Kind::Dashboard, "dash.test", "", 0, 0)),
+            ("e".into(), example(Kind::Reality, "site.test", "", 9443, 0)),
+            ("f".into(), example(Kind::Udp, "", "", 8083, 8443)),
+            ("g".into(), parked),
+            ("h".into(), offline),
+        ]);
+        assert_eq!(
+            route_domains(&routes),
+            BTreeMap::from([
+                ("one.test", "host"),
+                ("other.test", "path"),
+                ("vpn.test", "host"),
+                ("site.test", "host"),
+                ("dash.test", "host"),
+            ])
+        );
+        assert!(describe(&routes).is_empty());
+    }
+
     #[tokio::test]
     async fn stale_delete_cannot_remove_a_reassigned_or_parked_route() -> Result<()> {
         let tmp = tempfile::tempdir()?;

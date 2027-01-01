@@ -368,8 +368,32 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
             !config.redirect_aliases || managed_listener(&routes)?,
             crate::language::Msg("server.gateway.external_redirect")
         );
+        check_app_matches(config, routes)?;
     }
     Ok(())
+}
+
+// Use the proposed paths and redirects during preview and again under
+// deployment.lock before stopping the old release. Only matches are known
+// here. Backend addresses are resolved after startup.
+pub(crate) fn check_app_matches(
+    config: &crate::deploy::Config,
+    mut routes: BTreeMap<String, Route>,
+) -> Result<()> {
+    if !routes.values().any(|r| {
+        r.editor.as_deref().is_some_and(|rule| rule.spec.enabled)
+            && config.domains.contains(&r.host)
+    }) {
+        return Ok(());
+    }
+    for host in &config.domains {
+        let mut proposed = app_route(config, host, false);
+        for path in &config.paths {
+            proposed.paths.insert(path.prefix.clone(), String::new());
+        }
+        routes.insert(host.clone(), proposed);
+    }
+    crate::node_routes::validate(&routes)
 }
 
 pub fn port_status(
@@ -793,12 +817,25 @@ pub(crate) fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
 /// existing listener configuration even if the CLI has no broker overrides.
 pub async fn preserve_apps(root: &Path) -> Result<bool> {
     let mut routes = list(root)?;
+    let original_count = routes.len();
     // The local guard and authenticated dashboard are removed with Arivo.
     // Retain ordinary app routes, never leave a route to an unguarded socket.
     routes.retain(|_, r| {
         r.instance != "@panel" && r.editor.as_deref().is_none_or(|rule| rule.app_only())
     });
+    let save = || {
+        write_atomic(
+            &root.join("routes.json"),
+            serde_json::to_vec(&routes)?,
+            0o600,
+        )
+    };
     if !routes.values().any(|r| !r.external && r.enabled) {
+        // Stopped or private apps still retain routes.json across reinstall.
+        // Forget panel and relay destinations before their units are removed.
+        if routes.len() != original_count {
+            save()?;
+        }
         return Ok(false);
     }
     let engine = crate::gateway::engine(root)?;
@@ -807,11 +844,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
             write_atomic(&root.join("traefik-dashboard"), b"0", 0o600)?;
         }
         crate::gateway::apply(root, engine, &routes).await?;
-        write_atomic(
-            &root.join("routes.json"),
-            serde_json::to_vec(&routes)?,
-            0o600,
-        )?;
+        save()?;
         return Ok(true);
     }
     let path = Path::new(FILE);
@@ -844,11 +877,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
             return Err(crate::language::Msg("server.gateway.save_routes").because(e));
         }
     }
-    write_atomic(
-        &root.join("routes.json"),
-        serde_json::to_vec(&routes)?,
-        0o600,
-    )?;
+    save()?;
     Ok(true)
 }
 
@@ -1122,10 +1151,14 @@ pub(crate) async fn resume_after_copy(
                 .ok_or(crate::language::Msg("server.gateway.address_missing"))?;
             route.paths.clone_from(&item.runtime.path_targets);
         }
-        ensure!(
-            route.enabled && (key == route.host || route.editor.is_some()),
-            crate::language::Msg("server.gateway.copy_address")
-        );
+        // A REALITY rule also needs a second, independently running service.
+        // Keep its match reserved but offline if that service is unavailable.
+        // Discovery can restore it after rechecking both endpoints.
+        let ready = match route.editor.as_deref() {
+            Some(rule) => route.enabled || rule.spec.kind == crate::node_routes::Kind::Reality,
+            None => route.enabled && key == route.host,
+        };
+        ensure!(ready, crate::language::Msg("server.gateway.copy_address"));
         next.insert(key, route);
     }
     commit_table(
@@ -1184,6 +1217,27 @@ pub(crate) async fn remove_instance(
     Ok(())
 }
 
+fn app_route(config: &crate::deploy::Config, host: &str, external: bool) -> Route {
+    Route {
+        host: host.to_owned(),
+        instance: config.id(),
+        target: String::new(),
+        paths: BTreeMap::new(),
+        redirect_to: config
+            .domains
+            .first()
+            .filter(|first| {
+                config.redirect_aliases && first.as_str() != host && !host.starts_with(':')
+            })
+            .cloned(),
+        external,
+        tcp: false,
+        binding_port: None,
+        editor: None,
+        enabled: false,
+    }
+}
+
 pub async fn update(
     root: &Path,
     item: &Deployment,
@@ -1230,36 +1284,17 @@ pub async fn update(
         };
         // A stopped replacement reserves the name without inheriting the
         // previous container's address. Only a fresh start can enable it.
-        let target = if item.runtime.running {
-            item.runtime
+        let mut route = app_route(&item.config, host, external);
+        route.paths = item.runtime.path_targets.clone();
+        if item.runtime.running {
+            route.target = item
+                .runtime
                 .endpoint
                 .clone()
-                .ok_or(crate::language::Msg("server.gateway.project_http"))?
-        } else {
-            String::new()
-        };
-        all.insert(
-            host.clone(),
-            Route {
-                host: host.clone(),
-                instance: id.clone(),
-                target,
-                paths: item.runtime.path_targets.clone(),
-                redirect_to: item
-                    .config
-                    .domains
-                    .first()
-                    .filter(|first| {
-                        item.config.redirect_aliases && *first != host && !host.starts_with(':')
-                    })
-                    .cloned(),
-                external,
-                tcp: false,
-                binding_port: None,
-                editor: None,
-                enabled: item.runtime.running,
-            },
-        );
+                .ok_or(crate::language::Msg("server.gateway.project_http"))?;
+            route.enabled = true;
+        }
+        all.insert(host.clone(), route);
     }
     commit_table(root, &before, &all, commit, apply).await?;
     #[cfg(test)]
@@ -1329,13 +1364,13 @@ pub async fn refresh(root: &Path) -> Result<Value> {
             if !observed.contains_key(id)
                 && let Ok(item) = crate::runtime::active(root, id)
             {
-                observed.insert(id.to_owned(), item.runtime);
+                observed.insert(id.to_owned(), item.fingerprint()?);
             }
         }
     }
     for id in ids {
         let mut item = crate::runtime::active(root, &id)?;
-        observed.insert(id.clone(), item.runtime.clone());
+        observed.insert(id.clone(), item.fingerprint()?);
         if !item.runtime.running || item.runtime.publication_pending {
             for route in all.values_mut().filter(|r| r.instance == id) {
                 route.enabled = false;
@@ -1379,9 +1414,11 @@ pub async fn refresh(root: &Path) -> Result<Value> {
             list(root)? == before,
             crate::language::Msg("server.gateway.routes_changed")
         );
+        // Saving refreshed endpoints writes both copies of the full manifest.
+        // An approved tag may have changed without replacing the container.
         for (id, previous) in observed {
             ensure!(
-                crate::runtime::active(root, &id)?.runtime == previous,
+                crate::runtime::active(root, &id)?.fingerprint()? == previous,
                 crate::language::Msg("server.gateway.release_changed")
             );
         }

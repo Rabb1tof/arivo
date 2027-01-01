@@ -332,6 +332,23 @@ esac"#,
             assert_eq!(origin.address, address);
             assert_eq!(origin.backend, "172.19.0.12:8080");
             let key = r.instance.clone();
+
+            // A backup of the managed 3x-ui can finish while its website is
+            // down. Only verified addresses may return after discovery.
+            crate::containers::resolve_endpoints(&mut ui).await?;
+            fs::write(root.join("routes.json"), serde_json::to_vec(&rules)?)?;
+            routes::suspend_for_removal(root, &ui.config.id(), routes::apply).await?;
+            site.runtime.running = false;
+            runtime::save(root, &site)?;
+            routes::resume_after_copy(root, &ui, rules.clone()).await?;
+            let paused = routes::list(root)?;
+            assert!(!paused[&key].enabled);
+            assert_eq!(paused[&key].editor, rules[&key].editor);
+            site.runtime.running = true;
+            runtime::save(root, &site)?;
+            routes::refresh(root).await?;
+            assert_eq!(routes::list(root)?, rules);
+
             // A passive lookup alone cannot adopt a new website release.
             let mut next_site = site.clone();
             next_site.runtime.release = Uuid::new_v4().simple().to_string();

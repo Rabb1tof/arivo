@@ -766,7 +766,7 @@ export async function editor(signal) {
     signal,
   );
   if (!signal.aborted) state.nodes = nodes;
-  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
+  const free = inventory(book, items, [], access, gateway)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   let p = items.find((i) => i.id === state.id);
@@ -1098,7 +1098,7 @@ onChange('destination', async (id, el) => {
   ]);
   if (!f.isConnected || id !== f.targetNode) return;
   f.direct = gateway?.engine === 'none' && gateway.managed !== false;
-  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
+  const free = inventory(book, items, [], access, gateway)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   paint('#target-names', html`${chooseName(free)}`);

@@ -77,6 +77,7 @@ function tagAction(tag, major) {
 }
 function tagActions(meta, offers) {
   return html`<div class="actions">
+      ${offers?.moved === true ? html`<small>${phrase('template_plan.digest')}</small>${tagAction(meta.selected_tag, false)}` : ''}
       ${offers?.tag ? tagAction(offers.tag, false) : ''}
       ${offers?.major ? tagAction(offers.major, true) : ''}
       ${button('change-image-tag', phrase('template_tag.change'))}
@@ -189,7 +190,11 @@ on('review-image-tag', (value, b) => {
     const offer = ctx.source.offers.find((o) => offerTag(ctx.source, o) === value);
     return reviewImageOffer(ctx.source, offer, ctx);
   }
-  if (![ctx.r.tag_offers?.tag, ctx.r.tag_offers?.major].includes(value))
+  const offers = ctx.r.tag_offers;
+  if (
+    ![offers?.tag, offers?.major].includes(value) &&
+    !(offers?.moved === true && value === ctx.meta.selected_tag)
+  )
     throw new MessageError(phrase('software.changed_offer'));
   return reviewTemplate(ctx.id, {}, { ...ctx, tag: imageTag(value) });
 });

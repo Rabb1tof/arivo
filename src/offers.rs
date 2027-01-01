@@ -1,5 +1,6 @@
 //! Match update offers to the checked deployment and to one exact stream of versions.
 use super::{BTreeMap, Component, Inventory, Reminder, Result, Value, digest, field, now};
+use crate::software::{app_version, template_app_version};
 use anyhow::ensure;
 use serde::Serialize;
 
@@ -73,11 +74,22 @@ pub(super) fn reconcile_templates(inv: &mut Inventory, apps: &Value) -> Result<(
         })
         .map(|r| r.project.clone())
         .collect::<std::collections::BTreeSet<_>>();
-    if changed.is_empty() {
-        return Ok(());
-    }
+    let mut relink = !changed.is_empty();
     inv.rows.retain_mut(|row| {
-        if !app_row(row) || !changed.contains(&row.project) {
+        if !app_row(row) {
+            return true;
+        }
+        // A saved scan can still contain the recipe version on an app row
+        // even when the release, tag and available offers have not changed.
+        if !changed.contains(&row.project) {
+            if row.kind == "app"
+                && let Some(app) = current.get(row.project.as_str())
+                && let Some(version) = template_app_version(app, true)
+                && row.version != version
+            {
+                row.set_app_version(version);
+                relink = true;
+            }
             return true;
         }
         let Some(app) = current.get(row.project.as_str()) else {
@@ -101,11 +113,13 @@ pub(super) fn reconcile_templates(inv: &mut Inventory, apps: &Value) -> Result<(
             if !crate::versions::image_id(&row.version) {
                 row.version.clear();
             }
-        } else {
-            if row.kind == "template" && app["template"] != row.name {
+        } else if row.kind == "template" {
+            if app["template"] != row.name {
                 return false;
             }
             row.version = field(app, "version").to_owned();
+        } else {
+            row.set_app_version(app_version(app, true));
         }
         row.deployment.clone_from(&identities[row.project.as_str()]);
         row.checked = Some(0);
@@ -119,7 +133,9 @@ pub(super) fn reconcile_templates(inv: &mut Inventory, apps: &Value) -> Result<(
         row.describe(crate::language::Msg("server.versions.not_checked"));
         true
     });
-    super::apply_links(inv);
+    if relink {
+        super::apply_links(inv);
+    }
     Ok(())
 }
 
@@ -141,7 +157,10 @@ pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory)
         .map(|r| (r.key(), r))
         .collect::<BTreeMap<_, _>>();
     for row in inv.rows.iter_mut().filter(|r| app_row(r)) {
-        if let Some(saved) = matched.remove(&row.key()) {
+        if let Some(mut saved) = matched.remove(&row.key()) {
+            if row.independent_app_version {
+                saved.set_app_version(&row.version);
+            }
             *row = saved;
         } else {
             row.checked = Some(0);
@@ -260,6 +279,100 @@ mod tests {
     use super::super::{Store, notifications};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn old_app_captions_cannot_hide_recipe_and_image_offers_or_be_reused_as_app_versions()
+    -> Result<()> {
+        let id = "tools:prod";
+        let mut apps = json!([{"id":id,"template":"it-tools","image_tag":"1.0.3","version":"7.0.0",
+            "runtime":{"release":"initial"},"template_images":{"enabled":true,"repository":"team/tools",
+            "selected_tag":"1.0.3","app_digest":format!("sha256:{}", "a".repeat(64))}}]);
+        let inventory = |apps: &Value| {
+            Inventory::build(
+                &json!({"id":"local","template_image_tags":true}),
+                super::super::Scan::default(),
+                &json!({}),
+                apps,
+            )
+        };
+        let mut inv = inventory(&apps)?;
+        let mut image = Component::new(
+            "image",
+            "app",
+            field(&apps[0]["template_images"], "app_digest"),
+            "team/tools:1.0.3",
+        );
+        image.project = id.into();
+        image.template_image_tags = true;
+        image.next_tag = "1.0.4".into();
+        image.status = "new-tag".into();
+        inv.rows.push(image);
+        let app = inv.rows.iter().position(|row| row.kind == "app").unwrap();
+        let template = inv
+            .rows
+            .iter()
+            .position(|row| row.kind == "template")
+            .unwrap();
+        inv.rows[template].candidate("7.0.1");
+        mark_apps(&mut inv, &apps)?;
+        let saved = json!(inv);
+        let prefs = BTreeMap::new();
+        let expected = actionable(&inv, &prefs);
+        assert_eq!(expected.len(), 2);
+        let legacy = || -> Result<Inventory> {
+            let mut inv: Inventory = serde_json::from_value(saved.clone())?;
+            inv.rows[app].version = "7.0.0".into();
+            inv.rows[app].independent_app_version = false;
+            inv.rows[app].status = "observed".into();
+            Ok(inv)
+        };
+        let mut offline = legacy()?;
+        let mut linked = Component::new("service", "worker", "7.0.0", "systemd");
+        linked.link = offline.rows[app].key();
+        offline.rows.push(linked);
+        let offline: Inventory = serde_json::from_value(json!(offline))?;
+        assert!(offline.rows[app].version.is_empty());
+        assert!(offline.rows.last().unwrap().version.is_empty());
+        assert_eq!(actionable(&offline, &prefs), expected);
+        let mut reused = inventory(&apps)?;
+        reuse_apps(&mut reused, &apps, legacy()?)?;
+        let mut reconciled = legacy()?;
+        reconcile_templates(&mut reconciled, &apps)?;
+        for view in [&reused, &reconciled] {
+            assert_eq!(view.rows[app].version, "");
+            assert_eq!(view.rows[app].status, "unknown");
+            assert_eq!(view.rows[template].version, "7.0.0");
+            assert_eq!(actionable(view, &prefs), expected);
+        }
+        apps[0]["template_images"]["app_version"] = json!("1.0.3");
+        reconcile_templates(&mut reconciled, &apps)?;
+        assert_eq!(reconciled.rows[app].version, "1.0.3");
+        let stored: Inventory = serde_json::from_value(json!(reconciled))?;
+        assert_eq!(stored.rows[app].version, "1.0.3");
+        assert_eq!(actionable(&reconciled, &prefs), expected);
+        apps[0]["image_tag"] = json!("1.0.4");
+        apps[0]["template_images"] = Value::Null;
+        reconcile_templates(&mut reconciled, &apps)?;
+        assert!(reconciled.rows[app].version.is_empty());
+        assert_eq!(reconciled.rows[template].version, "7.0.0");
+        assert!(actionable(&reconciled, &prefs).is_empty());
+        // A previous built-in with no explicit choice still has a recipe
+        // version. Neither a package-only scan nor a read can reuse it.
+        apps[0].as_object_mut().unwrap().remove("image_tag");
+        apps[0]["template_hash"] = json!("previous");
+        let mut old = legacy()?;
+        mark_apps(&mut old, &apps)?;
+        let mut partial = inventory(&apps)?;
+        reuse_apps(&mut partial, &apps, old)?;
+        let mut reconciled = legacy()?;
+        mark_apps(&mut reconciled, &apps)?;
+        reconcile_templates(&mut reconciled, &apps)?;
+        for view in [&partial, &reconciled] {
+            assert!(view.rows[app].version.is_empty());
+            assert_eq!(view.rows[template].version, "7.0.0");
+        }
+        Ok(())
+    }
 
     #[test]
     fn center_drops_only_the_old_instances_offers_after_selection_or_deployment() -> Result<()> {

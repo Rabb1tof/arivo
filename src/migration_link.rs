@@ -37,6 +37,7 @@ pub(crate) struct Tunnel {
     // Keep the reviewed requirement on subsequent frames without a Source
     // body, including restore and commit after an agent reconnects.
     tagged: bool,
+    needs_builtin: bool,
 }
 
 impl Tunnel {
@@ -46,6 +47,7 @@ impl Tunnel {
     pub(crate) fn for_source(source: &crate::backups::migration::Source) -> Self {
         Self {
             tagged: source.image_tag.is_some(),
+            needs_builtin: source.builtin_revision.is_some(),
             ..Self::default()
         }
     }
@@ -67,6 +69,12 @@ impl Tunnel {
             );
             let link = fleet.link(server).await?;
             Self::require_version(&link.version)?;
+            if self.needs_builtin {
+                ensure!(
+                    link.operation_protocol >= IMAGE_TAG_PROTOCOL,
+                    crate::language::Msg("server.backup.template")
+                );
+            }
             Self::check_protocol(link.operation_protocol, self.tagged)?;
         }
         Ok(())
@@ -109,6 +117,14 @@ impl Tunnel {
         let tagged = self.tagged || source.get("image_tag").is_some();
         if tagged || source["long_exports"] == true || source.get("registry_manifests").is_some() {
             Self::check_protocol(link.operation_protocol, tagged)?;
+        }
+        // The 0.19 receiver has the previous built-in Immich mount and
+        // cannot check the recipe digest during destination or warm.
+        if self.needs_builtin || source.get("builtin_revision").is_some() {
+            ensure!(
+                link.operation_protocol >= IMAGE_TAG_PROTOCOL,
+                crate::language::Msg("server.backup.template")
+            );
         }
         if frame["data"]["custom_logging"] == true
             || frame["data"]["source"]["custom_logging"] == true

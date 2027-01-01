@@ -91,6 +91,8 @@ The test uses the real updater and an unchanged repository tag to distinguish a 
 
 Use the same private fixture binaries in a second fresh guest for [older reader and agent compatibility](lab_template_compat.py). Run `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_compat.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. The two agents use separate executor roots on one guest with a shared Docker daemon. The older peer must reject an explicit tag before pausing the source, accept a compatible catalog copy and restore its data. A current peer must keep the tag. After binary rollback, verify the untagged backup with the older reader. Destroy the guest after the check.
 
+For the [upstream storage check](lab_template_storage.py), use a separate offline guest with the regular candidate, a fresh local panel, the full permission profile and managed Traefik as described below. Preload n8n, runners, PostgreSQL and the Immich PostgreSQL image at the exact references in the bundled templates. Run `ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp python3 -B -u tests/lab_template_storage.py`. The test recreates the Immich database service only, checks a saved SQL row, deploys the complete n8n stack through Arivo, removes it with data retention, rejects a different tag and verifies the row after reinstall. Destroy the guest and its volumes even on failure.
+
 <a id="маршруты-traefik-и-3x-ui"></a>
 
 ## Traefik routes and 3x-ui

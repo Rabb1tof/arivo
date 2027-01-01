@@ -420,6 +420,75 @@ fn first_git_review_allows_only_a_matching_manual_reinstall() -> Result<()> {
 }
 
 #[tokio::test]
+async fn compose_path_conflicts_with_custom_routes_are_rejected_before_stopping() -> Result<()> {
+    use crate::node_routes::{self, Kind};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    SANDBOX
+        .scope(root.into(), async {
+            let mut current = prepare(root, true)?;
+            current.config.method = Method::Compose;
+            current.config.source = "compose.yaml".into();
+            current.config.service = "web".into();
+            save(root, &current)?;
+            fs::write(root.join("gateway"), "traefik")?;
+            let host = &current.config.domains[0];
+            let mut table = routes::list(root)?;
+            table.get_mut(host).unwrap().external = false;
+            let mut custom = node_routes::tests::example(Kind::Http, host, "/api/sub", 8080, 0);
+            custom.editor.as_deref_mut().unwrap().spec.priority = 2;
+            table.insert(custom.instance.clone(), custom);
+            node_routes::validate(&table)?;
+            fs::write(root.join("routes.json"), serde_json::to_vec(&table)?)?;
+            publish(root, &table)?;
+            let mut next = current.clone();
+            next.runtime.release = "b".repeat(32);
+            let control = control_dir(root, &next);
+            fs::create_dir_all(&control)?;
+            fs::write(
+                control.join("compose.json"),
+                br#"{"services":{"web":{},"api":{}}}"#,
+            )?;
+            for (prefix, reason) in [
+                ("/api/sub", "server.node_routes.duplicate"),
+                ("/api", "server.node_routes.priority"),
+            ] {
+                next.config.paths =
+                    serde_json::from_value(json!([{"prefix":prefix,"service":"api","port":5010}]))?;
+                let preview = preview_on(root, &next.config, false).await.unwrap_err();
+                assert_eq!(crate::problem::presentation(&preview).unwrap().key, reason);
+                let error = transition(root, next.clone(), Some(current.clone()), true)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(crate::problem::presentation(&error).unwrap().key, reason);
+                assert!(!root.join("calls").exists() && root.join("alive").is_file());
+                assert_eq!(
+                    active(root, &current.config.id())?.fingerprint()?,
+                    current.fingerprint()?
+                );
+                assert_eq!(routes::list(root)?, table);
+                assert_eq!(
+                    fs::read(root.join("published"))?,
+                    serde_json::to_vec(&table)?
+                );
+            }
+            next.config.paths[0].prefix = "/api2".into();
+            check_launch(root, &next)?;
+            next.config.domains.insert(0, "primary.test".into());
+            next.config.redirect_aliases = true;
+            let alias = preview_on(root, &next.config, false).await.unwrap_err();
+            assert_eq!(
+                crate::problem::presentation(&alias).unwrap().key,
+                "server.node_routes.sni"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn rollback_uses_current_paths_and_refuses_a_missing_target_before_stopping() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

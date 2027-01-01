@@ -148,6 +148,37 @@ async fn pinned(
     );
     Ok(id)
 }
+
+// Older clients install the catalog tag with the recipe's normal pull policy.
+// Validate the full release, including database mounts, by local ID
+// before tagging any service.
+async fn catalog_group(
+    cfg: &crate::deploy::Config,
+    plan: &crate::compose::Plan,
+    auth: &crate::connections::registry::Auth,
+) -> Result<crate::versions::Reviewed> {
+    crate::template_tags::check_group(&cfg.template, &plan.model)?;
+    let mut pins = Vec::new();
+    for (name, spec) in plan.model["services"]
+        .as_object()
+        .ok_or(crate::language::Msg("server.ops.compose_services"))?
+    {
+        let reference = crate::util::text(spec, "image")?;
+        let policy = plan.pull.get(name).copied().unwrap_or_default();
+        pins.push(crate::template_update::Pin {
+            service: name.clone(),
+            reference: reference.into(),
+            manifest: String::new(),
+            config: pinned(reference, policy, auth).await?,
+        });
+    }
+    Ok(
+        crate::template_update::fetch_images(cfg, auth, &pins, &BTreeMap::new())
+            .await?
+            .review,
+    )
+}
+
 pub(crate) fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     let mut cmd = docker();
     let dir = control_dir(root, item);
@@ -323,6 +354,15 @@ pub async fn prepare(
                     args: serde_json::json!({"names": (plan.missing.join(", ")).to_string()})
                 }
             );
+            let catalog = if reviewed.is_none()
+                && previous.is_none()
+                && crate::template_tags::protects_data(&cfg.template)
+            {
+                Some(catalog_group(cfg, &plan, &auth).await?)
+            } else {
+                None
+            };
+            let reviewed = reviewed.or(catalog.as_ref());
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
             let mut built = std::collections::BTreeSet::new();
