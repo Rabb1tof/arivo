@@ -28,7 +28,7 @@ def require_isolated():
     for family in ['-4','-6']:
         assert not subprocess.check_output(['ip',family,'route','show','default']).strip()
     assert Path('/run/arivo-executor.sock').is_socket()
-    for port in (80,443):
+    for port in (80,443,18080):
         assert not subprocess.check_output(['ss','-H','-ltn','sport','=',':'+str(port)]).strip()
 
 def stage(msg):
@@ -55,6 +55,7 @@ def main():
     from lab_deploy import place
     from lab_route_guard import info, free
     from lab_route_editor import draft, save, toggle
+    from lab_route_start import exercise_start
     require_guest()
     assert PANEL == 'panel.proxy.test' and SITE == 'app.proxy.test'
     node = shutil.which('node')
@@ -77,7 +78,7 @@ def main():
         app = mutate(local,'deploy',config={
             'project':name,'instance':'web','method':'systemd','source':source,
             'port':free(socket.SOCK_STREAM),'health':'/ready','env':{'LABEL':'v1'},
-            'version':'v1','domains':[SITE],
+            'version':'v1','domains':[SITE],'publish':18080,
         })
     finally:
         root('unlink','/srv/arivo/sources/'+source)
@@ -153,6 +154,10 @@ def main():
         # test-only login details go over a pipe, never command arguments or logs.
         subprocess.run([node,str(HERE/'lab_dashboard_domain.cjs')],input=json.dumps(details),
                        check=True,timeout=535,text=True,env=env)
+    stage('stopped Traefik, failed publication, recovery and reviewed activation')
+    exercise_start(local, route, disable=True)
+    eventually(site, 30)
+    eventually(primary, 30)
     stage('completed')
 if __name__ == '__main__':
     try:

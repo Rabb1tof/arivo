@@ -68,6 +68,13 @@ pub(super) async fn picture(
     .ok()
 }
 
+// Older summaries and cleanup reports share the same routing metadata.
+// Without a measured instant only the welcome cover, which has its own
+// freshness indicator, is eligible for a new image or Telegram menu reuse.
+pub(super) fn can_illustrate(page: &str, chart_at: Option<i64>) -> bool {
+    chart_at.map_or(page == "/start", |at| at > 0 && at.abs_diff(now()) < 60)
+}
+
 // Freeze the first rendered bytes (or the absence of an image) before
 // contacting the provider. A retry must not show a different measurement.
 pub(super) async fn delivery_picture(
@@ -92,7 +99,7 @@ pub(super) async fn delivery_picture(
     // A queued report may be hours old. Never attach a fresh chart to an
     // older reading. Retries reuse their original cached result above.
     let zone = &wording.timezone;
-    let png = if wording.chart_at.is_some_and(|at| at.abs_diff(now()) >= 60) {
+    let png = if !can_illustrate(page, wording.chart_at) {
         None
     } else {
         picture(node, fleet, server, page, hours, zone)

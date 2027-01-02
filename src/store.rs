@@ -451,7 +451,7 @@ impl Store {
                     "ip":r.get::<_,Option<String>>(7)?,"login":r.get::<_,Option<String>>(8)?,
                     "client":r.get::<_,Option<String>>(9)?,"method":r.get::<_,Option<String>>(10)?,
                     "reason":r.get::<_,Option<String>>(11)?
-                }),r.get(12)?))
+                }),event_metadata(r,12)?))
             })?;
             let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             if after.is_some() {
@@ -461,6 +461,15 @@ impl Store {
         })
         .await
     }
+}
+
+// SQLite can store non-UTF-8 bytes in a TEXT column. A malformed optional
+// caption must not stall the notification cursor or hide the original event.
+pub(crate) fn event_metadata(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<String>> {
+    Ok(row.get_ref(index)?.as_str().ok().map(str::to_owned))
 }
 
 // Optional metadata may be missing, unreadable, or come from a newer build.

@@ -959,6 +959,8 @@ export function checkedPlan(plan, revision, change) {
     !plan.blocked.every(nonempty) ||
     !plan.affected.every(nonempty) ||
     typeof plan.restart !== 'boolean' ||
+    (plan.start !== undefined &&
+      (typeof plan.start !== 'boolean' || (plan.start && plan.restart))) ||
     !nonempty(plan.summary)
   )
     throw stale();
@@ -1077,6 +1079,11 @@ async function preview(ctx, change, source) {
         }
         <p class="${danger ? 'warn' : ''}">${effect}</p>
         ${plan.restart ? html`<p class="warn">${phrase('node_routes.restart')}</p>` : ''}
+        ${
+          plan.start === undefined && ctx.view.running !== true && change.op !== 'grant'
+            ? html`<p class="warn">${phrase('node_routes.legacy_start')}</p>`
+            : ''
+        }
         ${
           plan.blocked.length
             ? html`<div role="status" class="warn">

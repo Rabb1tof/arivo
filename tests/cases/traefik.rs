@@ -712,6 +712,45 @@ fn preview_is_loopback_only_and_does_not_issue_certificates() -> Result<()> {
 }
 
 #[test]
+fn interrupted_first_start_restores_only_the_reviewed_files() -> Result<()> {
+    for existing in [false, true] {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let startup = root.join("startup");
+        let rules = root.join("rules");
+        let old = Snapshot {
+            startup: existing.then(|| b"original startup".to_vec()),
+            rules: existing.then(|| b"original rules".to_vec()),
+        };
+        let encoded = StartBackup::encode(
+            &old,
+            b"candidate startup",
+            b"candidate rules",
+            existing,
+            !existing,
+        )?;
+        let parse = || serde_json::from_slice::<StartBackup>(&encoded);
+        assert_eq!(parse()?.guarded, existing);
+        assert_eq!(parse()?.autostart, !existing);
+        old.restore(&startup, &rules)?;
+        write_atomic(&startup, b"candidate startup", 0o444)?;
+        // A crash between the two replacements still has a known state.
+        parse()?.check(&startup, &rules)?;
+        write_atomic(&rules, b"external edit", 0o444)?;
+        assert!(parse()?.restore(&startup, &rules).is_err());
+        assert_eq!(fs::read(&startup)?, b"candidate startup");
+        assert_eq!(fs::read(&rules)?, b"external edit");
+        write_atomic(&rules, b"candidate rules", 0o444)?;
+        for _ in 0..2 {
+            parse()?.restore(&startup, &rules)?;
+            assert_eq!(prior(startup.to_str().unwrap())?, old.startup);
+            assert_eq!(prior(rules.to_str().unwrap())?, old.rules);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_or_stale_raw_data_cannot_confirm_a_reload() -> Result<()> {
     let desired = json!({"http":{
         "routers":{"site":{"entryPoints":["secure"],"service":"site","rule":"Host(`site.test`)","tls":{},"middlewares":["cookies"]}},
@@ -730,12 +769,31 @@ fn partial_or_stale_raw_data_cannot_confirm_a_reload() -> Result<()> {
     }
     raw["routers"]["site@file"]["middlewares"] = json!(["cookies@file"]);
     accepted(&desired, &raw)?;
+    let mut viewed = raw.clone();
+    viewed["routers"]["site@file"]["tls"] = json!({"options":"default"});
+    accepted(&desired, &viewed)?;
+    let mut issued = desired.clone();
+    issued["http"]["routers"]["site"]["tls"] = json!({"certResolver":"arivo"});
+    assert!(accepted(&issued, &viewed).is_err());
+    viewed["routers"]["site@file"]["tls"]["certResolver"] = json!("arivo");
+    accepted(&issued, &viewed)?;
+    assert!(accepted(&desired, &viewed).is_err());
+    issued["http"]["routers"]["site"]["tls"]["options"] = json!("origin");
+    assert!(accepted(&issued, &viewed).is_err());
+    issued["http"]["routers"]["site"]["tls"] = Value::Null;
+    assert!(accepted(&issued, &viewed).is_err());
     for (path, value) in [
         (
             "/services/site@file/loadBalancer/servers/0/url",
             json!("http://127.0.0.1:8101"),
         ),
         ("/routers/site@file/status", json!("disabled")),
+        ("/routers/site@file/tls", Value::Null),
+        ("/routers/site@file/tls", json!({"options":"foreign"})),
+        (
+            "/routers/site@file/tls",
+            json!({"options":"default","domains":[]}),
+        ),
         ("/routers/site@file/middlewares", json!([])),
         ("/routers/site@file/rule", json!("Host(`stale.test`)")),
         (
@@ -1066,6 +1124,26 @@ async fn traefik_live_dashboard_alias() -> Result<()> {
             .status(),
         404
     );
+    // Visiting the router list changes the representation of implicit
+    // TLS defaults in /api/rawdata, even before a new provider is loaded.
+    let visit = async || -> Result<()> {
+        let private = config.address("control")?;
+        let rows: Value = http
+            .get(format!(
+                "http://{private}/api/http/routers?page=1&per_page=100"
+            ))
+            .header("X-Arivo-Probe", &params.probe)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(rows.as_array().unwrap().iter().any(|r| {
+            r["tls"]["options"] == "default" && r["entryPoints"] == json!(["secure"])
+        }));
+        Ok(())
+    };
+    visit().await?;
     let next = dashboard_patch(&all, &before, &token, params.bridge)?.unwrap();
     publish_dashboard(&file, &before, &next, &check).await?;
     assert_eq!(pid, process.id());
@@ -1126,6 +1204,7 @@ async fn traefik_live_dashboard_alias() -> Result<()> {
     }
     // A previous-generation worker republishes the durable redirect-only
     // table on rollback. Confirm the live provider dropped all hosted reads.
+    visit().await?;
     publish_dashboard(&file, &next, &before, &check).await?;
     assert_eq!(
         request(true, Method::GET, "/").send().await?.headers()["location"],

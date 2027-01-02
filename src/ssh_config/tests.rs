@@ -39,6 +39,9 @@ struct Sim {
     socket: bool,
     native_socket: bool,
     socket_override: bool,
+    socket_state: Option<&'static str>,
+    missing_ipv6: bool,
+    wrong_ipv6_owner: bool,
     generated: u16,
     broken_generator: bool,
     disconnect_on_refresh: bool,
@@ -345,13 +348,14 @@ impl Fake {
             }
             (host::CTL, ["show", .., "ssh.socket"]) if state.native_socket => {
                 let port = state.generated;
+                let active = state.socket_state.unwrap_or("active");
                 let extra = if state.socket_override {
                     format!(" {SOCKET_PATH}")
                 } else {
                     String::new()
                 };
                 Ok(format!(
-                    "Id=ssh.socket\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\nNeedDaemonReload=no\nTriggers=ssh.service\nAccept=no\nBindIPv6Only=ipv6-only\nFragmentPath=/usr/lib/systemd/system/ssh.socket\nDropInPaths=/run/systemd/generator/ssh.socket.d/addresses.conf{extra}\nListen=0.0.0.0:{port} (Stream)\nListen=[::]:{port} (Stream)\n"
+                    "Id=ssh.socket\nLoadState=loaded\nActiveState={active}\nUnitFileState=enabled\nNeedDaemonReload=no\nTriggers=ssh.service\nAccept=no\nBindIPv6Only=ipv6-only\nFragmentPath=/usr/lib/systemd/system/ssh.socket\nDropInPaths=/run/systemd/generator/ssh.socket.d/addresses.conf{extra}\nListen=0.0.0.0:{port} (Stream)\nListen=[::]:{port} (Stream)\n"
                 ))
             }
             (host::CTL, ["show", .., "ssh.socket"]) => Ok(if state.socket {
@@ -427,6 +431,7 @@ impl Fake {
                 if std::mem::take(&mut state.no_reload) {
                     bail!("restart failure")
                 }
+                state.socket_state = None;
                 state.port = state.generated;
                 Ok(String::new())
             }
@@ -504,9 +509,16 @@ impl Fake {
                 } else {
                     "(\"sshd\",pid=101,fd=3),"
                 };
-                Ok(format!(
-                    "LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:({daemon}(\"systemd\",pid=1,fd=4))\nLISTEN 0 128 [::]:{port} [::]:* users:({daemon}(\"systemd\",pid=1,fd=5))\n"
-                ))
+                let mut lines = format!(
+                    "LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:({daemon}(\"systemd\",pid=1,fd=4))\n"
+                );
+                if !state.missing_ipv6 {
+                    let owner = if state.wrong_ipv6_owner { "" } else { daemon };
+                    lines.push_str(&format!(
+                        "LISTEN 0 128 [::]:{port} [::]:* users:({owner}(\"systemd\",pid=1,fd=5))\n"
+                    ));
+                }
+                Ok(lines)
             }
             ("/usr/bin/ss", ["-H", "-ltnp"]) => Ok(format!(
                 "LISTEN 0 128 0.0.0.0:{} 0.0.0.0:* users:((\"sshd\",pid=101,fd=3))\n{}",
@@ -1661,6 +1673,22 @@ async fn dual_stack_trial_edits_only_port_digits_and_requires_a_new_login() -> R
             assert_eq!(host::read(&socket)?.mode, 0o644);
             assert!(executor(&root, "ssh-config-confirm", &proof).await.is_err());
             fake.connect("alice", "ED25519");
+            // A successful IPv4 login does not prove that the configured
+            // IPv6 socket is still bound to the same daemon and PID 1.
+            for missing in [true, false] {
+                {
+                    let mut state = fake.state.lock().unwrap();
+                    state.missing_ipv6 = missing;
+                    state.wrong_ipv6_owner = !missing;
+                }
+                let refusal = executor(&root, "ssh-config-confirm", &proof).await.unwrap_err();
+                assert_eq!(
+                    crate::problem::detail(&refusal).key,
+                    if missing { "server.ssh.socket_drift" } else { "server.ssh.socket_owner" }
+                );
+                assert!(guard(&root).is_err());
+            }
+            fake.state.lock().unwrap().wrong_ipv6_owner = false;
             let result = executor(&root, "ssh-config-confirm", &proof).await?;
             assert_eq!(result["last"]["state"], "confirmed");
             assert_eq!(result["settings"]["port"], 2244);
@@ -1915,6 +1943,80 @@ async fn coordinated_port_trial_binds_the_review_and_rechecks_the_protection_gra
     Ok(())
 }
 
+#[tokio::test]
+async fn socket_edit_during_jail_confirmation_keeps_the_recovery_journal() -> Result<()> {
+    context(async |fake| {
+        let socket = fake.dual_socket()?;
+        let root = fake.root();
+        let protection = port_sync::Fixture::new(&fake.base, 22)?;
+        protection
+            .scope(async {
+                let request =
+                    json!({"verify_user":"alice","changes":{"port":2244},"sync_protection":true});
+                let result = apply(&fake, request, false).await?;
+                let ticket = result["pending"]["ticket"].as_str().unwrap();
+                let installed = fs::read_to_string(&socket)?;
+                fake.connect("alice", "ED25519");
+                protection.edit_during_check(&socket);
+                let proof = json!({"confirm":true,"ticket":ticket});
+                assert!(executor(&root, "ssh-config-confirm", &proof).await.is_err());
+                assert_eq!(
+                    fs::read_to_string(&socket)?,
+                    format!("{installed}# local edit\n")
+                );
+                assert!(guard(&root).is_err());
+                assert_ne!(recovery::last(&root)["state"], "confirmed");
+                // Only the administrator restores the expected bytes.
+                write_atomic(&socket, &installed, 0o644)?;
+                recover(&root, Some(ticket), false).await?;
+                assert_eq!(fake.port(), 22);
+                assert_eq!(protection.port(), 22);
+                assert_eq!(fs::read_to_string(socket)?, SOCKET_DUAL);
+                guard(&root)
+            })
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn socket_edit_during_jail_rollback_cannot_close_recovery() -> Result<()> {
+    context(async |fake| {
+        let socket = fake.dual_socket()?;
+        let root = fake.root();
+        let protection = port_sync::Fixture::new(&fake.base, 22)?;
+        protection
+            .scope(async {
+                let request =
+                    json!({"verify_user":"alice","changes":{"port":2244},"sync_protection":true});
+                let result = apply(&fake, request, false).await?;
+                let ticket = result["pending"]["ticket"].as_str().unwrap();
+                protection.edit_during_check(&socket);
+                assert!(recover(&root, Some(ticket), false).await.is_err());
+                assert_eq!(fake.port(), 22);
+                assert_eq!(protection.port(), 22);
+                assert_eq!(
+                    fs::read_to_string(&socket)?,
+                    format!("{SOCKET_DUAL}# local edit\n")
+                );
+                assert_ne!(recovery::last(&root)["state"], "expired");
+                assert_protection_recovery(&root, "combined", "server.ssh_jail.sync_rollback")
+                    .await?;
+                assert!(recover(&root, Some(ticket), false).await.is_err());
+                assert_eq!(
+                    fs::read_to_string(&socket)?,
+                    format!("{SOCKET_DUAL}# local edit\n")
+                );
+                write_atomic(&socket, SOCKET_DUAL, 0o644)?;
+                recover(&root, Some(ticket), false).await?;
+                assert_eq!(recovery::last(&root)["state"], "expired");
+                guard(&root)
+            })
+            .await
+    })
+    .await
+}
+
 async fn assert_protection_recovery(root: &Path, kind: &str, key: &str) -> Result<()> {
     let view = executor(root, "ssh-config", &json!({})).await?;
     assert_eq!(view["protection_recovery"], true);
@@ -2040,6 +2142,60 @@ async fn failed_manual_protection_rollback_cannot_be_confirmed_inside_the_trial_
             .await
     })
     .await
+}
+
+#[tokio::test]
+async fn combined_rollback_rechecks_pid_one_and_respects_an_intentional_stop() -> Result<()> {
+    for boot in [true, false] {
+        context(async |fake| {
+            let socket = fake.dual_socket()?;
+            let root = fake.root();
+            let protection = port_sync::Fixture::new(&fake.base, 22)?;
+            protection
+                .scope(async {
+                    let request =
+                        json!({"verify_user":"alice","changes":{"port":2244},"sync_protection":true});
+                    let reply = apply(&fake, request, false).await?;
+                    let ticket = reply["pending"]["ticket"].as_str();
+                    fake.state.lock().unwrap().service_down = true;
+                    if boot {
+                        write_atomic(
+                            &host::path("/proc/sys/kernel/random/boot_id"),
+                            "boot-B",
+                            0o644,
+                        )?;
+                        let host = Arc::clone(&fake);
+                        protection.during_check(move || {
+                            host.state.lock().unwrap().missing_ipv6 = true;
+                            Ok(())
+                        });
+                        assert!(recover(&root, None, true).await.is_err());
+                        assert!(guard(&root).is_err());
+                        assert_eq!(fake.port(), 22);
+                        assert_eq!(protection.port(), 22);
+                        fake.state.lock().unwrap().missing_ipv6 = false;
+                        recover(&root, None, true).await?;
+                    } else {
+                        for state in ["failed", "activating"] {
+                            fake.state.lock().unwrap().socket_state = Some(state);
+                            assert!(recover(&root, ticket, false).await.is_err());
+                            assert!(guard(&root).is_err());
+                        }
+                        fake.state.lock().unwrap().socket_state = Some("inactive");
+                        recover(&root, ticket, false).await?;
+                        assert_eq!(fake.state.lock().unwrap().socket_state, Some("inactive"));
+                        assert_eq!(fake.state.lock().unwrap().actions, ["arm", "restart"]);
+                    }
+                    assert_eq!(fs::read_to_string(&socket)?, SOCKET_DUAL);
+                    assert_eq!(recovery::last(&root)["service"], "inactive");
+                    assert!(fake.state.lock().unwrap().service_down);
+                    guard(&root)
+                })
+                .await
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

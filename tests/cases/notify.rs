@@ -545,6 +545,21 @@ async fn journal_delivery_and_offsets_survive_restart_and_failed_commit() -> Res
         Ok(())
     }).await?;
     db.audit("error", "before restart").await?;
+    let id = db
+        .run(|db| {
+            let id: i64 = db.query_row("SELECT max(id) FROM events", [], |row| row.get(0))?;
+            db.execute(
+                "INSERT INTO event_text(event_id,meta) VALUES(?1,CAST(?2 AS TEXT))",
+                rusqlite::params![id, b"private-fixture-\xff".as_slice()],
+            )?;
+            Ok(id)
+        })
+        .await?;
+    let entry = db.events(Some("error".into()), 1).await?.remove(0);
+    assert_eq!(entry["id"], id);
+    assert_eq!(entry["message"], "before restart");
+    assert!(entry["presentation"].is_null());
+    assert!(!entry.to_string().contains("private-fixture"));
     assert!(poll(&db).await.is_err());
     assert_eq!(count(&db, "before restart").await?, (0, 0));
     drop(db);
@@ -578,6 +593,7 @@ async fn journal_delivery_and_offsets_survive_restart_and_failed_commit() -> Res
         }) => result??,
     }
     assert_eq!(count(&db, "before restart").await?, (1, 1));
+    assert_eq!(count(&db, "private-fixture").await?, (0, 0));
     drop(db);
     let db = Store::open(&file)?;
     poll(&db).await?;
@@ -1380,6 +1396,112 @@ async fn one_off_partial_queue_reports_the_missed_channel_without_repeating_othe
 }
 
 #[tokio::test]
+async fn full_queues_warn_once_per_period_without_consuming_delivery_receipts() -> Result<()> {
+    for (topic, routes) in [
+        ("summary", vec!["webhook", "mail"]),
+        ("updates", vec!["webhook"]),
+    ] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("queue.db");
+        let db = Store::open(&path)?;
+        let notify = Notifications::default();
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{(topic):routes}}}}),
+        )
+        .await?;
+        db.run(|db| {
+            for channel in ["webhook", "mail"] {
+                for _ in 0..64 {
+                    enqueue(db, channel, "local", "busy", false)?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        let key = "event-sent:test";
+        let schedule = async |db: &Store, period: i64| {
+            notify
+                .scheduled(
+                    db,
+                    "local",
+                    topic,
+                    key.into(),
+                    json!(period),
+                    "report".to_owned(),
+                )
+                .await
+        };
+        let first = schedule(&db, 71).await?;
+        assert_eq!(first.full, routes);
+        assert!(first.queued.is_empty());
+        drop(db);
+        let db = Store::open(&path)?;
+        let repeated = schedule(&db, 71).await?;
+        assert_eq!(repeated.full, routes);
+        assert!(repeated.queued.is_empty());
+        assert!(db.load::<Value>(key).await?.is_none());
+        for channel in &routes {
+            assert!(
+                db.load::<Value>(&format!("{key}:{channel}"))
+                    .await?
+                    .is_none()
+            );
+        }
+        let warnings = db.events(Some("integration".into()), 10).await?;
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0]["presentation"]["key"],
+            "server.delivery.not_queued"
+        );
+        assert_eq!(
+            warnings[0]["presentation"]["args"]["channels"],
+            routes.join(", ")
+        );
+        for (index, &channel) in routes.iter().enumerate() {
+            db.run(move |db| {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE deliveries SET state='sent' WHERE channel=?1 AND message='busy'",
+                        [channel],
+                    )?,
+                    64
+                );
+                Ok(())
+            })
+            .await?;
+            let next = schedule(&db, 71).await?;
+            assert_eq!(next.queued, [channel]);
+            assert_eq!(next.full, routes[index + 1..]);
+            assert_eq!(db.events(Some("integration".into()), 10).await?, warnings);
+        }
+        assert_eq!(db.load::<Value>(key).await?, Some(json!(71)));
+        assert!(schedule(&db, 71).await?.queued.is_empty());
+        for &channel in &routes {
+            db.run(move |db| {
+                let count: i64 = db.query_row(
+                    "SELECT count(*) FROM deliveries WHERE channel=?1 AND message='report'",
+                    [channel],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 1);
+                for _ in 0..63 {
+                    enqueue(db, channel, "local", "busy", false)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        for _ in 0..2 {
+            assert_eq!(schedule(&db, 72).await?.full, routes);
+        }
+        assert_eq!(db.events(Some("integration".into()), 10).await?.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn formatted_reports_keep_the_original_measurement_and_only_the_routed_host() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
     let instant = 1_798_877_864;
@@ -1598,6 +1720,11 @@ async fn destination_timezone_has_its_own_clock_but_shares_the_recipient_revisio
     let reset = edit(json!({"timezone":"","language_revision":pref["language_revision"]})).await?;
     assert_eq!(reset["language"], "ru");
     assert_eq!(reset["timezone"], "");
+    assert!(
+        db.load::<Value>("destination-timezone:discord")
+            .await?
+            .is_none()
+    );
     let other =
         edit(json!({"timezone":"Europe/Moscow","language_revision":reset["language_revision"]}))
             .await?;
@@ -1607,12 +1734,180 @@ async fn destination_timezone_has_its_own_clock_but_shares_the_recipient_revisio
     let new = saved().await?["channels"][id].clone();
     assert_eq!(new["language"], "en");
     assert_eq!(new["timezone"], "");
+    assert!(
+        db.load::<Value>("destination-timezone:discord")
+            .await?
+            .is_none()
+    );
     assert_eq!(
         notify.call(&node, "deliveries", json!({})).await?[0]["state"],
         "cancelled"
     );
     edit(json!({"enabled":false,"language_revision":new["language_revision"]})).await?;
     assert!(db.load::<Value>(pref_key).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rc2_language_rewrite_keeps_only_the_same_mail_recipient_timezone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("preferences.db");
+    let notify = Notifications::default();
+    let language_key = "destination-language:mail";
+    let zone_key = "destination-timezone:mail";
+    let legacy_revision = uuid::Uuid::new_v4();
+    let (config, history, zone) = {
+        let db = Store::open(&path)?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        notify.call(&node, "channel-set", json!({"channel":"mail","config":{
+            "enabled":true, "server":"mail.example.test", "port":465, "user":"sender",
+            "from":"sender@example.test", "address":"first@example.test", "secret":"fixture-only",
+            "language":"en","timezone":"Europe/Berlin"
+        }})).await?;
+        notify
+            .call(
+                &node,
+                "rules-set",
+                json!({"rules":{"daily":true, "hour":4, "minute":23,
+            "routes":{"summary":["mail"],"updates":["mail"]}}}),
+            )
+            .await?;
+        // No delivery worker runs here. A pre-existing queued report must
+        // keep its original body and language through both binary changes.
+        notify
+            .call(&node, "test-channel", json!({"channel":"mail"}))
+            .await?;
+        let config = db.load::<Value>("channels").await?.unwrap();
+        let history = notify.call(&node, "deliveries", json!({})).await?;
+        let saved = db.load::<Value>(language_key).await?.unwrap();
+        let zone = db.load::<Value>(zone_key).await?.unwrap();
+        assert_eq!(saved.as_object().unwrap().len(), 3);
+        assert!(saved.get("timezone").is_none());
+        assert_eq!(zone, json!([saved["recipient"], "Europe/Berlin"]));
+        assert!(!zone.to_string().contains("fixture-only"));
+        // rc.2 serializes exactly these three fields and rotates the revision.
+        db.save(
+            language_key,
+            &json!({"recipient":saved["recipient"],
+            "language":"de","revision":legacy_revision}),
+        )
+        .await?;
+        (config, history, zone)
+    };
+    let db = Store::open(&path)?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let channels = || notify.call(&node, "channels", json!({}));
+    let restored = channels().await?;
+    let mail = &restored["channels"]["mail"];
+    assert_eq!(mail["language"], "de");
+    assert_eq!(mail["timezone"], "Europe/Berlin");
+    assert_eq!(mail["language_revision"], json!(legacy_revision));
+    assert!(mail.get("recipient").is_none());
+    assert_eq!(db.load::<Value>("channels").await?.unwrap(), config);
+    assert_eq!(notify.call(&node, "deliveries", json!({})).await?, history);
+    assert_eq!(notify.daily_schedules(&db).await?[0]["cron"], "23 4 * * *");
+    let before = db.events(Some("integration".into()), 10).await?;
+    db.run(|db| {
+        db.execute_batch(
+            "CREATE TRIGGER reject_zone BEFORE UPDATE ON kv
+            WHEN NEW.k='destination-timezone:mail' BEGIN SELECT RAISE(FAIL,'fixture'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert!(
+        notify
+            .call(
+                &node,
+                "channel-set",
+                json!({"channel":"mail","config":{
+                    "language":"ru","timezone":"UTC","language_revision":legacy_revision
+                }})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(channels().await?, restored);
+    assert_eq!(db.events(Some("integration".into()), 10).await?, before);
+    // A replacement on the older binary leaves the unknown zone key behind.
+    let mut other = config;
+    other["channels"]["mail"]["address"] = json!("next@example.test");
+    let recipient = crate::util::digest(serde_json::to_vec(&(
+        "mail",
+        "next@example.test",
+        "fixture-only",
+        "mail.example.test",
+        "sender",
+        465,
+    ))?);
+    db.save("channels", &other).await?;
+    db.save(
+        language_key,
+        &json!({"recipient":recipient,"language":"ru","revision":uuid::Uuid::new_v4()}),
+    )
+    .await?;
+    let replaced = channels().await?;
+    assert_eq!(replaced["channels"]["mail"]["language"], "ru");
+    assert_eq!(replaced["channels"]["mail"]["timezone"], "");
+    assert_eq!(db.load::<Value>(zone_key).await?, Some(zone));
+    notify
+        .call(
+            &node,
+            "channel-set",
+            json!({"channel":"mail","config":{"enabled":false}}),
+        )
+        .await?;
+    assert!(db.load::<Value>(zone_key).await?.is_none());
+    assert!(db.load::<Value>(language_key).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_optional_mail_wording_cannot_stall_the_delivery_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("mail.db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let notify = Notifications::default();
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true,"server":"localhost",
+        "port":465,"from":"arivo@example.invalid","address":"owner@example.invalid",
+        "user":"arivo","secret":"local"}},"rules":{}}),
+    )
+    .await?;
+    for _ in 0..2 {
+        notify
+            .call(&node, "test-channel", json!({"channel":"mail"}))
+            .await?;
+    }
+    let letters = notify.call(&node, "deliveries", json!({})).await?;
+    let items = letters.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let first = items[1]["id"].as_i64().unwrap();
+    db.run(move |db| {
+        assert_eq!(
+            db.execute(
+                "UPDATE kv SET v=CAST(X'FF' AS TEXT) WHERE k=?",
+                [format!("delivery-words:{first}")]
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .await?;
+    for letter in items.iter().rev() {
+        notify
+            .local_email_delivery(&node, &fleet, letter, true)
+            .await?;
+    }
+    let after = notify.call(&node, "deliveries", json!({})).await?;
+    for (index, letter) in items.iter().enumerate() {
+        assert_eq!(after[index]["id"], letter["id"]);
+        assert_eq!(after[index]["message"], letter["message"]);
+        assert_eq!(after[index]["tries"], 1);
+        assert_eq!(after[index]["state"], "sent");
+    }
     Ok(())
 }
 

@@ -305,6 +305,10 @@ pub(super) struct Socket {
 }
 
 impl Socket {
+    pub fn dual_stack(&self) -> bool {
+        self.addresses.len() == 2
+    }
+
     pub fn source(&self) -> Option<String> {
         self.drop_in
             .as_ref()
@@ -444,13 +448,14 @@ impl Socket {
     }
 
     // Prove both the effective addresses and the exact local file after
-    // generator execution, before restarting.
+    // generator execution, before restarting. Return whether the socket
+    // must keep listening, including when PID 1 alone owns it at boot.
     pub async fn activate(
         &self,
         port: u16,
         service_live: bool,
         recover_inactive: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         host::run(host::CTL, &["daemon-reload"], 30, 8192)
             .await
             .map_err(|error| crate::language::Msg("server.ssh.socket_update").because(error))?;
@@ -482,7 +487,13 @@ impl Socket {
                 })?;
             let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
             actual.bound(&lines, None)?;
+        } else {
+            ensure!(
+                host::property(&current, "ActiveState") == Some("inactive"),
+                SOCKET
+            );
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }

@@ -20,9 +20,9 @@ const LANGUAGE: Msg = Msg("server.delivery.language");
 struct Saved {
     recipient: String,
     language: String,
-    // Missing on earlier hubs. Keep UTC event instants and the existing
-    // Moscow report clock until this recipient chooses a display zone.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    // rc.2 rewrites this document on language edits. Join the zone only
+    // in memory so the persistent language format stays identical.
+    #[serde(skip)]
     timezone: String,
     revision: Uuid,
 }
@@ -51,6 +51,20 @@ fn key(id: &str) -> String {
     format!("destination-language:{id}")
 }
 
+fn zone_key(id: &str) -> String {
+    format!("destination-timezone:{id}")
+}
+
+// Called in the same transaction as the shared preference revision.
+// Retain only a recipient fingerprint and an explicit display zone.
+fn save_zone(db: &Connection, id: &str, recipient: &str, timezone: &str) -> Result<()> {
+    if timezone.is_empty() {
+        db.execute("DELETE FROM kv WHERE k=?", [zone_key(id)])?;
+        return Ok(());
+    }
+    store::put(db, &zone_key(id), &(recipient, timezone))
+}
+
 // Keep credentials and their fingerprint private. The public revision is an
 // independent random ID. Edits made during downgrade can replace a recipient.
 fn recipient(id: &str, ch: &Channel) -> Result<String> {
@@ -66,9 +80,16 @@ fn recipient(id: &str, ch: &Channel) -> Result<String> {
 
 fn read(db: &Connection, id: &str, ch: &Channel) -> Result<Saved> {
     let recipient = recipient(id, ch)?;
-    let raw: Option<String> = db
-        .query_row("SELECT v FROM kv WHERE k=?", [key(id)], |row| row.get(0))
-        .optional()?;
+    let (raw, zone) = db.query_row(
+        "SELECT (SELECT v FROM kv WHERE k=?1), (SELECT v FROM kv WHERE k=?2)",
+        [key(id), zone_key(id)],
+        |row| {
+            Ok((
+                store::event_metadata(row, 0)?,
+                store::event_metadata(row, 1)?,
+            ))
+        },
+    )?;
     let mut pref = raw
         .and_then(|s| serde_json::from_str::<Saved>(&s).ok())
         .filter(|s| s.recipient == recipient)
@@ -78,8 +99,12 @@ fn read(db: &Connection, id: &str, ch: &Channel) -> Result<Saved> {
             timezone: String::new(),
             revision: Uuid::nil(),
         });
-    if !valid_timezone(&pref.timezone) {
-        pref.timezone.clear();
+    if let Some((owner, timezone)) =
+        zone.and_then(|s| serde_json::from_str::<(String, String)>(&s).ok())
+        && owner == pref.recipient
+        && valid_timezone(&timezone)
+    {
+        pref.timezone = timezone;
     }
     Ok(pref)
 }
@@ -172,6 +197,7 @@ impl Edit {
                 store::put(&tx, &key(&id), &saved)?;
                 let tag = language::resolve(&id, &saved.language).tag();
                 let message = if changed_zone {
+                    save_zone(&tx, &id, &saved.recipient, &saved.timezone)?;
                     let zone = if saved.timezone.is_empty() {
                         Msg("server.delivery.default_zone").presentation()
                     } else {
@@ -217,7 +243,7 @@ impl Edit {
             );
         }
         let Some(ch) = new.channels.get(id) else {
-            db.execute("DELETE FROM kv WHERE k=?", [key(id)])?;
+            db.execute("DELETE FROM kv WHERE k IN (?1,?2)", [key(id), zone_key(id)])?;
             return Ok(());
         };
         let identity = recipient(id, ch)?;
@@ -237,13 +263,16 @@ impl Edit {
         {
             return Ok(());
         }
+        if prior.as_ref().is_none_or(|p| p.timezone != zone) {
+            save_zone(db, id, &identity, zone)?;
+        }
         store::put(
             db,
             &key(id),
             &Saved {
                 recipient: identity,
                 language: tag.to_owned(),
-                timezone: zone.to_owned(),
+                timezone: String::new(),
                 revision: Uuid::new_v4(),
             },
         )
@@ -315,9 +344,10 @@ impl Wording {
                 .query_row(
                     "SELECT v FROM kv WHERE k=?1",
                     [format!("delivery-words:{id}")],
-                    |row| row.get(0),
+                    |row| store::event_metadata(row, 0),
                 )
-                .optional()?;
+                .optional()?
+                .flatten();
             if let Some(words) = raw.and_then(|data| serde_json::from_str::<Self>(&data).ok())
                 && words.tag == tag
                 && (words.timezone.is_empty() || valid_timezone(&words.timezone))

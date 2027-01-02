@@ -66,6 +66,7 @@
   "delivery.review_error": "Prüfen Sie auf diesem Server unter „Protokoll → Ereignisse“ das Ergebnis, bevor Sie den Vorgang wiederholen.",
   "delivery.server": "Server  {value}",
   "delivery.when": "Zeit  {value}",
+  "delivery.detected": "Erkannt  {value}",
   "delivery.ssh_login": "Erfolgreiche SSH-Anmeldung",
   "delivery.ssh_failures": "Mehrere fehlgeschlagene SSH-Anmeldungen",
   "delivery.ssh_journal": "Lücken in der SSH-Überwachung",

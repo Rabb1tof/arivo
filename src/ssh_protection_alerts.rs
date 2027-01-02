@@ -1037,22 +1037,18 @@ mod tests {
             "rules":{"local":{"routes":{"urgent":["mail","telegram"]}}}}),
         )
         .await?;
-        for (id, tag) in [("mail", "de"), ("telegram", "ru")] {
+        for (id, tag, zone) in [("mail", "de", ""), ("telegram", "ru", "Europe/Moscow")] {
             let channels = notify.call(&node, "channels", json!({})).await?;
             notify
                 .call(
                     &node,
                     "channel-set",
-                    json!({"channel":id,"config":{"language":tag,
+                    json!({"channel":id,"config":{"language":tag,"timezone":zone,
                 "language_revision":channels["channels"][id]["language_revision"]}}),
                 )
                 .await?;
         }
         db.save("access", &json!({"mode":"domain","domain":"panel.example.org","pending":"candidate.example.org"})).await?;
-        let pref_key = "destination-language:telegram";
-        let mut pref = db.load::<Value>(pref_key).await?.unwrap();
-        pref["timezone"] = json!("Europe/Moscow");
-        db.save(pref_key, &pref).await?;
         let mut observation = sample(time, "192.0.2.54", true, false);
         let mut item = observation.journal.as_ref().unwrap()[0].clone();
         item.login = Some("alice".into());

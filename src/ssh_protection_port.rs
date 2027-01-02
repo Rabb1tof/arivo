@@ -615,6 +615,16 @@ impl Change {
         self.verify().await
     }
 
+    pub(crate) fn verify_file(&self) -> Result<()> {
+        let expected = if self.port == self.before {
+            self.previous
+        } else {
+            Some(self.port)
+        };
+        ensure!(existing()? == expected, DRIFT);
+        Ok(())
+    }
+
     pub(crate) async fn verify(&self) -> Result<()> {
         if self.port == self.before {
             return self.ready().await;
@@ -632,7 +642,7 @@ impl Change {
                 && live_port().await? == self.port,
             DRIFT
         );
-        Ok(())
+        self.verify_file()
     }
 
     // Rollback is independent of panel availability and of permissions that

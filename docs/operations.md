@@ -71,6 +71,8 @@ An Arivo update message names the server when known and shows the installed and 
 
 Software checks and update rules show up to eight offers, with important packages first. For an instance, distinguish a new tag from a changed image under the same tag. Open **Maintenance → Updates** for the full list. A catalog notice includes the revision and up to eight changed template IDs. Select **New catalog available** under **Projects → Templates** to review them.
 
+**Detected** shows when the panel first recorded the available update. If a message combines checks made at different times or the original event is missing, Arivo omits that line. A delayed delivery keeps the original detection time when available.
+
 If a queue fills during a version check, the next check queues a still-available update only for missed recipients. For a missed one-off rule report, check the log. When a scheduled check and a general scan find the same panel version or template catalog revision, each recipient sees one message. Arivo tracks agent and catalog notifications per server.
 
 If an instance image check fails, the panel waits for a successful check before retrying delivery. A replacement recipient never receives the previous recipient’s messages.

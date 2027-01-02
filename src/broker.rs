@@ -474,9 +474,14 @@ impl Client {
         let (mut reply, sock) = self.response(task).await?;
         Ok((reply["data"].take(), sock))
     }
-    pub(crate) async fn system_units(&self) -> Result<(Value, bool)> {
+    pub(crate) async fn system_units(&self) -> Result<(Value, bool, Value, bool)> {
         let (mut reply, _) = self.response(Task::SystemUnits).await?;
-        Ok((reply["data"].take(), reply["system_states"] == true))
+        Ok((
+            reply["data"].take(),
+            reply["system_states"] == true,
+            reply["systemd_routes"].take(),
+            reply["reconcile_routes"] == true,
+        ))
     }
     pub async fn run(&self, task: Task) -> Result<Value> {
         Ok(self.open(task).await?.0)
@@ -592,7 +597,11 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let reply = match result {
         // Older clients read only data. Older executors never receive an
         // unfamiliar operation unless replaced between these two reads.
-        Ok(data) if system_units => json!({"data":data,"system_states":true}),
+        Ok(data) if system_units => {
+            let (units, refresh) = crate::services::route_hints(root, crate::local_policy::public);
+            json!({"data":data, "system_states":true,
+                "systemd_routes":units, "reconcile_routes":refresh})
+        }
         Ok(data) => json!({"data":data}),
         Err(e) if e.is::<MissingMutationReply>() => {
             json!({"unknown":true,"error":MissingMutationReply.to_string()})
@@ -1029,13 +1038,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Routes => crate::routes::routes(root),
         Task::HasCustomRoutes => Ok(json!(
             root.join(crate::routes::REFRESH).try_exists()?
-                || crate::routes::list(root)?.iter().any(|(key, route)| {
-                    route
-                        .editor
-                        .as_deref()
-                        .is_some_and(|rule| rule.spec.enabled)
-                        || crate::bindings::custom(route) && key == &route.host
-                })
+                || crate::services::has_retained_routes(&crate::routes::list(root)?)
         )),
         Task::RetryHttps { domain } => crate::routes::retry_https(root, &domain).await,
         Task::RefreshRoutes => crate::routes::refresh(root).await,

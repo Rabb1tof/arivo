@@ -613,6 +613,97 @@ struct Snapshot {
     rules: Option<Vec<u8>>,
 }
 
+// Only the two generated provider documents belong in the short-lived,
+// root-only first-start journal. The paths, ACME store and keys are fixed
+// outside the journal. Never overwrite another writer's configuration.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBackup {
+    startup: Option<String>,
+    rules: Option<String>,
+    next_startup: String,
+    next_rules: String,
+    guarded: bool,
+    autostart: bool,
+}
+
+impl StartBackup {
+    fn encode(
+        old: &Snapshot,
+        startup: &[u8],
+        rules: &[u8],
+        guarded: bool,
+        autostart: bool,
+    ) -> Result<Vec<u8>> {
+        let document = |bytes: &Option<Vec<u8>>| -> Result<Option<String>> {
+            Ok(bytes
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()?
+                .map(str::to_owned))
+        };
+        Ok(serde_json::to_vec(&Self {
+            startup: document(&old.startup)?,
+            rules: document(&old.rules)?,
+            next_startup: digest(startup),
+            next_rules: digest(rules),
+            guarded,
+            autostart,
+        })?)
+    }
+
+    fn check(&self, startup: &Path, rules: &Path) -> Result<()> {
+        for (path, old, next) in [
+            (startup, &self.startup, &self.next_startup),
+            (rules, &self.rules, &self.next_rules),
+        ] {
+            if crate::routes::trusted_file(path)? {
+                let current = crate::runtime::read_limited(path, 32 * 1024 * 1024)?;
+                ensure!(
+                    Some(current.as_slice()) == old.as_deref().map(str::as_bytes)
+                        || digest(&current) == *next,
+                    crate::routes::START_PENDING
+                );
+            } else {
+                ensure!(old.is_none(), crate::routes::START_PENDING);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(self, startup: &Path, rules: &Path) -> Result<()> {
+        self.check(startup, rules)?;
+        Snapshot {
+            startup: self.startup.map(String::into_bytes),
+            rules: self.rules.map(String::into_bytes),
+        }
+        .restore(startup, rules)
+    }
+}
+
+pub(crate) async fn restore_start(root: &Path) -> Result<()> {
+    let backup: StartBackup = serde_json::from_slice(&crate::routes::start_backup(root)?)
+        .map_err(|e| crate::routes::START_PENDING.because(e))?;
+    let startup = Path::new(FILE);
+    let rules = Path::new(DYNAMIC);
+    ensure!(owned_unit(), crate::routes::START_PENDING);
+    system::inspect().await?;
+    // Cancel a queued restart as well as a running candidate. An enabled
+    // unit that was manually stopped must retain its boot policy.
+    stop_writer(root, !backup.autostart).await?;
+    systemctl(&["stop", "arivo-bridge.socket", "arivo-bridge.service"]).await?;
+    ensure!(
+        !system::inspect().await? && system::autostart().await? == backup.autostart,
+        crate::routes::START_PENDING
+    );
+    system::preflight()?;
+    backup.check(startup, rules)?;
+    if guard_installed()? != backup.guarded {
+        system::set_guard(backup.guarded).await?;
+    }
+    backup.restore(startup, rules)
+}
+
 impl Snapshot {
     // Applying a dynamic route must not bounce a running proxy just to
     // migrate log fields. Only retain the exact old allowlist. A capture
@@ -673,11 +764,22 @@ impl Snapshot {
     }
 }
 
-pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()> {
+pub async fn apply(
+    root: &Path,
+    all: &Routes,
+    certs: &Certificates,
+    reviewed_running: Option<bool>,
+) -> Result<()> {
     if !all.values().any(|r| r.enabled && !r.external) {
         return stop(root).await;
     }
     let running = system::inspect().await?;
+    if let Some(expected) = reviewed_running {
+        ensure!(
+            running == expected,
+            crate::language::Msg("server.gateway.rules_services")
+        );
+    }
     if !running {
         check_private_ports().await?;
     }
@@ -728,12 +830,36 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         !guard::limit(&mut config.rules, root).await?,
         crate::language::Msg("server.route_guard.service")
     );
-    system::install_units(protect).await?;
+    // A reviewed edit can still be refused by the state or journal check.
+    // Change the guard only inside the recoverable publication below.
+    let add_guard = reviewed_running.is_some() && protect && !previous_guard;
+    system::install_units(protect && !add_guard).await?;
     let startup = serde_json::to_vec(&config.startup)?;
     let rules = serde_json::to_vec(&config.rules)?;
     let changed = previous.startup.as_ref() != Some(&startup);
     let restart = running && changed && !previous.only_throttle_changed(&config.startup);
+    if let Some(expected) = reviewed_running {
+        let backup = if running {
+            None
+        } else {
+            Some(StartBackup::encode(
+                &previous,
+                &startup,
+                &rules,
+                previous_guard,
+                system::autostart().await?,
+            )?)
+        };
+        ensure!(
+            previous.startup == prior(FILE)? && previous.rules == prior(DYNAMIC)?,
+            crate::language::Msg("server.gateway.rules_services")
+        );
+        crate::routes::begin_edit(root, all, expected, system::inspect().await?, backup)?;
+    }
     let result = async {
+        if add_guard {
+            system::set_guard(true).await?;
+        }
         if restart {
             stop_writer(root, false).await?;
         }
@@ -780,6 +906,10 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     .await;
     if let Err(error) = result {
         let restored: Result<()> = async {
+            if reviewed_running == Some(false) {
+                restore_start(root).await?;
+                return crate::routes::finish_restored_start(root);
+            }
             if !running {
                 stop_units(root).await?;
             } else if restart {

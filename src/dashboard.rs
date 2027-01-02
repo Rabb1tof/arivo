@@ -205,6 +205,7 @@ pub(crate) async fn write<F: Future<Output = Result<Value>>>(
 
 async fn change(root: &Path, data: &Value) -> Result<Value> {
     let req = validate(data)?;
+    routes::guard_start(root)?;
     let old = enabled(root)?;
     ensure!(req.expected == old, Msg("server.gateway.server_changed"));
     let table = routes::list(root)?;

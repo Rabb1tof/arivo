@@ -716,7 +716,7 @@ impl Notifications {
         // persisted just the id and minute, so refresh it on first use.
         let mut reuse = !fresh
             && wants_photo
-            && wording.chart_at.is_none_or(|at| at.abs_diff(now()) < 60)
+            && media::can_illustrate(page, wording.chart_at)
             && was_photo
             && last_photo[1] == minute
             && last_photo[2] == page

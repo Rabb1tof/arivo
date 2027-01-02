@@ -115,6 +115,7 @@ const found = (id) => inventory?.items.find((s) => s.id === id);
 const restricted = () => state.member && state.access?.role !== 'owner';
 const can = (op, id = '') => !restricted() || allowed('node.' + op, id, true);
 const server = () => state.nodes.find((node) => node.id === state.node);
+const inventoryBusy = () => (inventory?.busy ? inventoryWarning() : '');
 // The inventory reads this executor now. Keep the node's local limits and
 // observation mode even if the older fleet snapshot lacked a broker.
 const serviceNode = () => {
@@ -122,6 +123,7 @@ const serviceNode = () => {
   if (
     !node ||
     !inventory ||
+    inventory.busy ||
     inventory.unreachable ||
     inventory.control === undefined ||
     inventory.control === node.broker
@@ -130,7 +132,11 @@ const serviceNode = () => {
   return { ...node, broker: inventory.control };
 };
 const serviceIssue = () =>
-  accessIssue('services', { node: serviceNode(), unavailable: inventory?.unreachable });
+  accessIssue('services', {
+    node: serviceNode(),
+    unavailable: inventory?.unreachable,
+    busy: inventoryBusy(),
+  });
 const isObserver = () => !!serviceIssue();
 const logIssue = (s, mode = 'stream') =>
   accessIssue(s.managed_by ? 'app-logs' : 'logs', {
@@ -138,6 +144,7 @@ const logIssue = (s, mode = 'stream') =>
     control: false,
     denied: !logAllowed(mode, s.managed_by, s.id),
     unavailable: inventory.unreachable,
+    busy: inventoryBusy(),
     missing: !inventory.control ? phrase('services.executor_help') : '',
   });
 const canViewLogs = (s) => !logIssue(s);
@@ -146,7 +153,7 @@ function monitorIssue(s) {
     node: serviceNode(),
     denied: restricted(),
     unavailable: inventory.unreachable,
-    busy: s.stale ? phrase('services.refresh_monitor') : '',
+    busy: inventoryBusy() || (s.stale ? phrase('services.refresh_monitor') : ''),
   });
 }
 function journalAction(s, label, compact = false) {
@@ -241,6 +248,7 @@ function inventoryWarning() {
 }
 function inventoryNote(source) {
   if (inventory.unreachable) return phrase('services.disconnected');
+  if (inventory.busy) return inventoryWarning();
   if (!source) return inventoryWarning() || phrase('services.no_stamp');
   if (!source.available) return phrase('services.docker_unavailable');
   if (!source.complete) return phrase('services.partial');
@@ -1012,6 +1020,11 @@ export async function workload(signal) {
   inventory = current;
   const svc = found(id);
   const backButton = button('services-back', phrase('services.list'), { symbol: 'services' });
+  if (inventory.busy) {
+    return {
+      view: html`${backButton}${empty(inventoryWarning(), button('retry', phrase('action.refresh'), { symbol: 'rotate' }))}`,
+    };
+  }
   if (!svc || (id.startsWith('docker:') && tab && svc.docker?.id !== tab)) {
     return {
       view: html`${backButton}${empty(svc ? phrase('services.replaced') : phrase('services.missing'))}

@@ -621,10 +621,13 @@ impl Notifications {
                     &period,
                     message.content(),
                 )?;
-                // One-off jobs and rule firings will not have another
-                // sampling tick for this result. Record any missed routes
-                // atomically without rolling back successful deliveries.
-                if !result.full.is_empty() && result.first {
+                // If every queue was full, no delivery receipt exists yet.
+                // Remember only the last warning period for this job or rule.
+                // The warning must never prevent an actual delivery later.
+                let warning = format!("notify-warning:{key}");
+                if !result.full.is_empty()
+                    && crate::store::get::<Value>(&tx, &warning)?.as_ref() != Some(&period)
+                {
                     Store::text_writer(
                         "integration",
                         Some((&server, "scheduler", "failed")),
@@ -635,6 +638,7 @@ impl Notifications {
                         },
                         Value::Null,
                     )(&tx)?;
+                    crate::store::put(&tx, &warning, &period)?;
                 }
                 tx.commit()?;
                 Ok(result)
@@ -1679,7 +1683,7 @@ pub(crate) enum Content<'a> {
     Event(&'a crate::language::Text, Option<i64>),
     Lines(&'a [crate::language::Text]),
     Report(&'a Report),
-    Localized(&'a dyn Fn(Language) -> String, Option<i64>),
+    Localized(&'a dyn Fn(Language, &DisplayClock) -> String, Option<i64>),
 }
 
 impl<'a> From<&'a str> for Content<'a> {
@@ -1703,7 +1707,7 @@ impl Content<'_> {
         match self {
             Self::Original(value) => value.to_string(),
             Self::Event(text, _) => text.render(language),
-            Self::Localized(render, _) => render(language),
+            Self::Localized(render, _) => render(language, clock),
             Self::Report(report) => report.render(language, clock, db, node),
             Self::Lines(lines) => lines
                 .iter()

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from lab_proxy_wire import LOOPBACK, PANEL, SITE, TCP, Backend, eventually, tls_socket
 from lab_route_guard import authorize, change, free, info, revoked
+from lab_route_start import exercise_start
 from lab_services import mutate, require_guest, root
 
 
@@ -249,6 +250,9 @@ def exercise_editor(panel, gateway, app):
 
         alias = "dashboard.proxy.test"
         link = draft("", 0, "", host=alias, kind="dashboard", priority=0)
+        exercise_start(panel, save(panel, link))
+        gateway.detached(alias, b"traefik-dashboard")
+        gateway.site()
         alias_id = save(panel, link)
         assert str(uuid.UUID(alias_id)) == alias_id
         destination = f"https://{PANEL}/#traefik-dashboard/local/{alias_id}"

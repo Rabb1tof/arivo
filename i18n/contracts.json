@@ -5,6 +5,12 @@
     },
     "context": "Original image tag recorded when retaining a template's data volumes."
   },
+  "server.node_routes.start": {
+    "args": {
+      "action": "message"
+    },
+    "context": "Traefik review only. Publishing a change will start the stopped proxy and make every enabled local route available."
+  },
   "server.node_routes.save": {
     "args": {
       "target": "text"
@@ -7073,6 +7079,12 @@
       "value": "text"
     },
     "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.detected": {
+    "args": {
+      "value": "text"
+    },
+    "context": "First detection by this panel. Keep two spaces before the date with its time zone."
   },
   "delivery.when": {
     "args": {

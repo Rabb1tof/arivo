@@ -66,6 +66,7 @@
   "delivery.review_error": "Open Log → Events on this server and check the operation’s result before retrying.",
   "delivery.server": "Server  {value}",
   "delivery.when": "Time  {value}",
+  "delivery.detected": "Detected  {value}",
   "delivery.ssh_login": "Successful SSH sign-in",
   "delivery.ssh_failures": "Repeated SSH sign-in failures",
   "delivery.ssh_journal": "Gaps in SSH monitoring",

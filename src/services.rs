@@ -67,13 +67,15 @@ pub struct Inventory {
     pub(crate) episode_version: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     // The inventory lock already serializes snapshots and policy writes.
-    // Keep only the autostart data from the last complete systemd read here.
+    // Keep autostart and private route hints from the last complete read.
     lock: Arc<Mutex<Option<UnitFiles>>>,
     pub(crate) sources: Arc<RwLock<Sources>>,
 }
 struct UnitFiles {
     until: Instant,
     autostart: BTreeMap<String, String>,
+    routes: Option<BTreeSet<String>>,
+    reconcile_routes: bool,
 }
 
 pub(crate) struct InventoryWrite<'a>(&'a Inventory);
@@ -115,6 +117,21 @@ impl Inventory {
     }
     pub(crate) fn needs_refresh(&self) -> bool {
         self.invalidated.load(Ordering::Acquire) != 0
+    }
+
+    fn route_interest(&self, name: Option<&str>) -> Option<bool> {
+        if self.needs_refresh() {
+            return None;
+        }
+        let files = self.lock.try_lock().ok()?;
+        let files = files.as_ref().filter(|v| Instant::now() < v.until)?;
+        // A Docker binding or an interrupted refresh must wake the general
+        // reconciliation, never the watch for an unrelated systemd unit.
+        if name.is_none() && files.reconcile_routes {
+            return Some(true);
+        }
+        let routes = files.routes.as_ref()?;
+        Some(name.map_or_else(|| !routes.is_empty(), |s| routes.contains(s)))
     }
 }
 
@@ -356,6 +373,89 @@ fn inventory_rows(mut reply: Value) -> Option<(Vec<Value>, bool)> {
     ))
 }
 
+// Internal scheduling hints only. Never forward a route, its host, grant
+// identity, executable, listener or port to the inventory client. Reserve
+// enough of the 8 KiB packet margin for the remaining envelope fields.
+fn checked_route_units(names: BTreeSet<String>) -> Option<BTreeSet<String>> {
+    (names.len() <= 128
+        && names.iter().map(|name| name.len() + 3).sum::<usize>() <= 7168
+        && names
+            .iter()
+            .all(|name| broker::restart_target(&format!("systemd:{name}")).is_ok()))
+    .then_some(names)
+}
+
+pub(crate) fn has_retained_routes(routes: &BTreeMap<String, crate::routes::Route>) -> bool {
+    routes.iter().any(|(slot, route)| {
+        route
+            .editor
+            .as_deref()
+            .is_some_and(|rule| rule.spec.enabled)
+            || crate::bindings::custom(route) && slot == &route.host
+    })
+}
+
+pub(crate) fn route_hints(
+    root: &std::path::Path,
+    policy: impl FnOnce() -> Value,
+) -> (Option<BTreeSet<String>>, bool) {
+    let pending = root
+        .join(crate::routes::REFRESH)
+        .try_exists()
+        .unwrap_or(true);
+    let Ok(routes) = crate::routes::list(root) else {
+        return (None, pending);
+    };
+    let refresh = pending || has_retained_routes(&routes);
+    (route_units(root, &routes, policy), refresh)
+}
+
+fn route_units(
+    root: &std::path::Path,
+    routes: &BTreeMap<String, crate::routes::Route>,
+    policy: impl FnOnce() -> Value,
+) -> Option<BTreeSet<String>> {
+    use crate::local_policy::{Feature, allowed};
+    let mut names = BTreeSet::new();
+    let mut grants = BTreeSet::new();
+    for (slot, route) in routes {
+        // enabled is the last runtime result. The active binding slot or
+        // requested editor state must survive a temporarily offline backend.
+        if crate::bindings::custom(route)
+            && slot == &route.host
+            && let Some((_, target)) = route.instance.split_once(':')
+            && let Some(name) = target.strip_prefix("systemd:")
+        {
+            names.insert(name.to_owned());
+        }
+        if let Some(rule) = route.editor.as_deref()
+            && rule.spec.enabled
+            && let Some(id) = rule.grant()
+        {
+            grants.insert(id);
+        }
+    }
+    if names.is_empty() && grants.is_empty() {
+        return Some(names);
+    }
+    let policy = policy();
+    if !allowed(&policy, Feature::Network) {
+        return None;
+    }
+    if !grants.is_empty() {
+        if !allowed(&policy, Feature::RouteTargets) {
+            return None;
+        }
+        let active = crate::route_guard::load(root).ok()?;
+        for id in grants {
+            if let Some(name) = active.get(id)?.target.strip_prefix("systemd:") {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    checked_route_units(names)
+}
+
 async fn system_units(
     client: &broker::Client,
     files: Option<UnitFiles>,
@@ -384,16 +484,20 @@ async fn system_units(
         // A broker can be replaced during an upgrade. Re-read the full
         // snapshot and its capabilities once, without retrying the new op.
     }
-    let (source, supported) = if client.enabled() {
+    let (source, supported, routes, reconcile_routes) = if client.enabled() {
         client.system_units().await?
     } else {
-        (host_units().await?, true)
+        (host_units().await?, true, json!([]), false)
     };
     let (rows, partial) = inventory_rows(source).ok_or(Msg("server.services.empty_system"))?;
     let (items, truncated) = unit_rows(rows);
     let complete = !partial && !truncated;
     let cache = (complete && supported).then(|| UnitFiles {
         until: now + RECONCILE,
+        reconcile_routes,
+        routes: serde_json::from_value(routes)
+            .ok()
+            .and_then(checked_route_units),
         autostart: items
             .iter()
             .filter(|s| !s.autostart.is_empty())
@@ -638,11 +742,22 @@ impl Discovery {
         self.events.routes |= work.routes;
     }
 
-    fn cgroup(&mut self, now: Instant, mask: inotify::EventMask, name: Option<&str>) -> bool {
+    fn cgroup(
+        &mut self,
+        now: Instant,
+        mask: inotify::EventMask,
+        name: Option<&str>,
+        inventory: &Inventory,
+    ) -> bool {
         if mask.contains(inotify::EventMask::Q_OVERFLOW) {
             self.queue(now, Refresh::FULL);
         } else if let Some(name) = name {
-            if let Some(work) = Refresh::event(name) {
+            if let Some(mut work) = Refresh::event(name) {
+                // An older executor or unavailable policy cannot supply
+                // target names. Keep the existing guarded reconciliation.
+                if work.systemd && inventory.route_interest(Some(name)) != Some(false) {
+                    work.routes = true;
+                }
                 self.queue(now, work);
             }
         } else {
@@ -1100,17 +1215,23 @@ impl Node {
                 && ((!d.config.direct_public && d.config.publish > 0)
                     || !d.config.domains.is_empty())
         });
+        let external = self.services.route_interest(None);
         if deployments.is_empty()
+            && external != Some(true)
             && !self
                 .db
                 .load::<bool>("custom-routes")
                 .await?
                 .unwrap_or(false)
         {
-            // --keep-apps preserves routes.json but removes the panel database.
-            // Check private apps once, including temporarily offline rules. A
-            // negative answer must never overwrite a concurrent route save.
-            if !has_apps {
+            // --keep-apps can retain an offline external route even without
+            // applications. Once discovery has run, a legacy, restricted or
+            // incomplete reply warrants one bounded check. A known empty
+            // target set on a fresh installation needs no additional IPC.
+            if !has_apps
+                && (external == Some(false)
+                    || self.metrics.inventory_version.load(Ordering::Acquire) == 0)
+            {
                 return Ok(true);
             }
             if !self
@@ -1270,7 +1391,7 @@ impl Node {
                     match item {
                         Some(Ok(event)) => {
                             let name = event.name.as_deref().and_then(|name|name.to_str());
-                            if !schedule.cgroup(now, event.mask, name) {
+                            if !schedule.cgroup(now, event.mask, name, &self.services) {
                                 stream = None;
                             }
                         }
@@ -1327,10 +1448,35 @@ impl Node {
     }
     pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
         if action == "services" {
-            if data["refresh"] == true {
-                self.refresh_services().await?
+            let refresh = if data["refresh"] == true {
+                self.refresh_services().await
             } else {
-                self.refresh_if_needed().await?;
+                self.refresh_if_needed().await
+            };
+            if let Err(error) = refresh {
+                // A project may be switching its listener. Do not publish
+                // a temporary stop or return old rows as current. Version
+                // zero makes the next real SSE sample trigger a fresh read.
+                if data["boot"] != true
+                    && crate::problem::Busy::refused(&error)
+                    && matches!(error.downcast_ref(), Some(crate::problem::Busy::Project))
+                    && self.metrics.inventory_version.load(Ordering::Acquire) != 0
+                {
+                    let mut sources = self.services.sources.read().await.clone();
+                    if sources.systemd.at.is_some() || sources.docker.at.is_some() {
+                        for source in [&mut sources.systemd, &mut sources.docker] {
+                            source.complete = false;
+                            source.available = false;
+                        }
+                        let warning = Msg("server.services.busy").presentation();
+                        return Ok(json!({
+                            "items":[],"version":0,"sources":sources,"control":false,"busy":true,
+                            "warning":warning.to_string(),"warning_presentation":warning,
+                            "guarded_restart":true,"docker_guard":true,"log_history":false,"free_logs":0
+                        }));
+                    }
+                }
+                return Err(error);
             }
             let free = self.logs.free().await;
             let list = self.services.all.read().await;
@@ -1762,6 +1908,394 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_list_is_temporary_and_never_licenses_a_change() -> Result<()> {
+        let (_home, node, listener) = fresh_node()?;
+        {
+            let _slot = node.jobs.acquire().await?;
+            assert!(node.service_call("services", json!({})).await.is_err());
+        }
+        exchange(
+            &listener,
+            &node,
+            Refresh::FULL,
+            vec![
+                (json!({"op":"deployment_index"}), json!({"data":{}})),
+                (json!({"op":"system_units"}), json!({"data":[]})),
+                (
+                    json!({"op":"inventory"}),
+                    json!({"data":[
+                        {"name":"shop","container":"b".repeat(64),"state":"running"}
+                    ]}),
+                ),
+            ],
+        )
+        .await?;
+        let committed = node.service_call("services", json!({})).await?;
+        assert!(committed["version"].as_u64().unwrap() > 0);
+        {
+            let _slot = node.jobs.acquire().await?;
+            node.sync_instances.store(true, Ordering::Release);
+            for refresh in [false, true] {
+                let pending = node
+                    .service_call("services", json!({"refresh":refresh}))
+                    .await?;
+                assert_eq!(pending["version"], 0);
+                assert_eq!(pending["items"], json!([]));
+                assert_eq!(pending["control"], false);
+                assert_eq!(
+                    pending["warning_presentation"]["key"],
+                    "server.services.busy"
+                );
+                assert!(!source_complete(&pending, false) && !source_complete(&pending, true));
+                assert_eq!(
+                    pending["sources"]["docker"]["at"],
+                    committed["sources"]["docker"]["at"]
+                );
+            }
+            for refusal in [
+                node.service_call("services", json!({"boot":true})).await,
+                node.service_call(
+                    "service-control",
+                    json!({"id":"docker:shop","action":"stop"}),
+                )
+                .await,
+            ] {
+                assert_eq!(
+                    refusal.unwrap_err().downcast_ref::<crate::problem::Busy>(),
+                    Some(&crate::problem::Busy::Project)
+                );
+            }
+            assert!(node.service("docker:shop").await?.running);
+            assert!(node.services.sources.read().await.complete(true));
+            node.sync_instances.store(false, Ordering::Release);
+        }
+        assert_eq!(node.service_call("services", json!({})).await?, committed);
+        Ok(())
+    }
+
+    #[test]
+    fn route_hints_include_offline_bindings_and_enabled_grants_only() -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let network = || json!({"enabled":["network"]});
+        let routes = || json!({"enabled":["network","route-targets"]});
+        assert_eq!(
+            route_hints(root, || panic!("no policy read needed")),
+            (Some(BTreeSet::new()), false)
+        );
+        let mut offline = example(Kind::Http, "reports.test", "/", 8080, 0);
+        offline.enabled = false;
+        offline.editor = None;
+        offline.instance = "@http:systemd:reports.service".into();
+        let mut parked = offline.clone();
+        parked.host = "disabled.test".into();
+        parked.instance = "@http:systemd:parked.service".into();
+        let mut table = BTreeMap::from([
+            (offline.host.clone(), offline),
+            (format!("~{}", parked.host), parked),
+        ]);
+        let file = root.join("routes.json");
+        std::fs::write(&file, serde_json::to_vec(&table)?)?;
+        let direct = BTreeSet::from(["reports.service".to_owned()]);
+        assert_eq!(route_hints(root, network), (Some(direct.clone()), true));
+        assert!(route_hints(root, || json!({"enabled":[]})).0.is_none());
+        let mut rule = example(Kind::Http, "grant.test", "/", 8080, 0);
+        let id = uuid::Uuid::new_v4().to_string();
+        rule.editor.as_mut().unwrap().spec.target = format!("grant:{id}");
+        rule.enabled = false;
+        let key = rule.instance.clone();
+        table.insert(key.clone(), rule);
+        std::fs::write(&file, serde_json::to_vec(&table)?)?;
+        assert!(route_hints(root, routes).0.is_none());
+        let granted = json!({(id.clone()):{
+            "id":id,"target":"systemd:billing.service","protocol":"tcp","port":8080,
+            "listen":29123,"group":"/system.slice/billing.service","container":null,
+            "executable":"d".repeat(64),"xray":false
+        }});
+        crate::util::write_atomic(
+            &root.join("route-grants.json"),
+            serde_json::to_vec(&granted)?,
+            0o600,
+        )?;
+        assert!(route_hints(root, network).0.is_none());
+        assert_eq!(
+            route_hints(root, routes).0,
+            Some(BTreeSet::from([
+                "billing.service".to_owned(),
+                "reports.service".to_owned()
+            ]))
+        );
+        table
+            .get_mut(&key)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap()
+            .spec
+            .enabled = false;
+        std::fs::write(&file, serde_json::to_vec(&table)?)?;
+        assert_eq!(route_hints(root, network), (Some(direct), true));
+        assert!(checked_route_units(BTreeSet::from(["../reports.service".to_owned()])).is_none());
+        assert!(
+            checked_route_units((0..129).map(|id| format!("unit-{id}.service")).collect())
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_route_hints_preserve_reconciliation_but_known_empty_hints_are_quiet()
+    -> Result<()> {
+        let (_home, node, listener) = inventory_node()?;
+        node.db.save("custom-routes", &true).await?;
+        for (reply, expected) in [
+            (json!({"data":[]}), true),
+            (
+                json!({"data":[],"system_states":true,"systemd_routes":null}),
+                true,
+            ),
+            (
+                json!({"data":[],"system_states":true,"systemd_routes":["../service"]}),
+                true,
+            ),
+            (
+                json!({"data":[],"system_states":true,"systemd_routes":[]}),
+                false,
+            ),
+        ] {
+            exchange(
+                &listener,
+                &node,
+                Refresh::FULL,
+                vec![
+                    (json!({"op":"system_units"}), reply),
+                    (json!({"op":"inventory"}), json!({"data":[]})),
+                ],
+            )
+            .await?;
+            let now = Instant::now();
+            let mut schedule = Discovery::new(now);
+            assert!(schedule.due(now, false).files);
+            schedule.cgroup(
+                now,
+                inotify::EventMask::CREATE,
+                Some("sample.service"),
+                &node.services,
+            );
+            let work = schedule.due(now + COALESCE, false);
+            assert!(work.systemd && !work.docker && !work.files);
+            assert_eq!(work.routes, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_first_route_save_overrides_a_cached_negative_without_replaying_the_write()
+    -> Result<()> {
+        let (_home, node, listener) = inventory_node()?;
+        let request = json!({
+            "request_id":uuid::Uuid::new_v4(),"host":"reports.test",
+            "kind":"http","target":"systemd:reports.service","port":8080,"enabled":true
+        });
+        let peer = async {
+            respond(&listener, "has_custom_routes", json!(false)).await?;
+            let (mut socket, _) = listener.accept().await?;
+            let task: Task = serde_json::from_slice(&broker::read_packet(&mut socket).await?)?;
+            assert!(matches!(task, Task::Network { action, .. } if action == "route-save"));
+            // The marker must already be durable before the executor can
+            // commit the first binding and lose its response.
+            assert_eq!(node.db.load::<bool>("custom-routes").await?, Some(true));
+            drop(socket);
+            respond(&listener, "refresh_routes", json!({})).await
+        };
+        let check = async {
+            assert!(
+                !node
+                    .has_custom_routes(Instant::now() + ROUTE_LOOKUP)
+                    .await?
+            );
+            let error = node.call("route-save", request.clone()).await.unwrap_err();
+            assert!(error.is::<crate::broker::MissingMutationReply>());
+            assert!(node.services.needs_refresh());
+            assert_eq!(node.services.retained_routes.get(), Some(&false));
+            let same = node.call("route-save", request).await.unwrap_err();
+            assert!(same.is::<crate::broker::MissingMutationReply>());
+            assert!(node.refresh_routes().await?);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(peer, check)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_routes_with_no_apps_are_checked_once_only_when_hints_are_unknown()
+    -> Result<()> {
+        for (snapshot, retained) in [
+            (json!({"data":[]}), Some(true)),
+            (
+                json!({"data":[],"system_states":true,"systemd_routes":null}),
+                Some(true),
+            ),
+            (
+                json!({"data":{"items":[],"partial":true},"system_states":true,"systemd_routes":[]}),
+                Some(true),
+            ),
+            (json!({"data":[]}), Some(false)),
+            (
+                json!({"data":[],"system_states":true,"systemd_routes":[]}),
+                None,
+            ),
+        ] {
+            let (_home, node, listener) = inventory_node()?;
+            // No applications, no custom-routes key, no initial discovery.
+            assert!(tokio::time::timeout(Duration::from_secs(1), node.refresh_routes()).await??);
+            exchange(
+                &listener,
+                &node,
+                Refresh::FULL,
+                vec![
+                    (json!({"op":"system_units"}), snapshot),
+                    (json!({"op":"inventory"}), json!({"data":[]})),
+                ],
+            )
+            .await?;
+            let peer = async {
+                if let Some(found) = retained {
+                    respond(&listener, "has_custom_routes", json!(found)).await?;
+                    if found {
+                        respond(&listener, "refresh_routes", json!({})).await?;
+                        respond(&listener, "refresh_routes", json!({})).await?;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let check = async {
+                assert!(node.refresh_routes().await?);
+                assert!(node.refresh_routes().await?);
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::try_join!(peer, check)
+            })
+            .await??;
+            assert_eq!(node.services.retained_routes.get().copied(), retained);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn docker_bindings_and_pending_refresh_survive_an_empty_panel_database() -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+        for case in ["http", "tcp", "parked", "marker"] {
+            let (home, node, listener) = inventory_node()?;
+            let root = home.path();
+            if case == "marker" {
+                std::fs::write(root.join(crate::routes::REFRESH), b"1")?;
+            } else {
+                let mut route = example(Kind::Http, "front.test", "/", 8080, 0);
+                route.editor = None;
+                route.enabled = false;
+                route.tcp = case == "tcp";
+                let kind = if route.tcp { "tcp" } else { "http" };
+                route.instance = format!("@{kind}:docker:front");
+                let slot = if case == "parked" {
+                    "~front.test"
+                } else {
+                    "front.test"
+                };
+                std::fs::write(root.join("routes.json"), json!({(slot):route}).to_string())?;
+            }
+            let (names, refresh) = route_hints(root, || json!({"enabled":[]}));
+            assert_eq!(names, Some(BTreeSet::new()));
+            assert_eq!(refresh, case != "parked");
+            let snapshot = json!({"data":[],"system_states":true,
+                "systemd_routes":names,"reconcile_routes":refresh});
+            let docker = Refresh::event("docker-front.scope").unwrap();
+            for scope in [Refresh::FULL, docker] {
+                let mut calls = Vec::new();
+                if scope.systemd {
+                    calls.push((json!({"op":"system_units"}), snapshot.clone()));
+                }
+                calls.push((json!({"op":"inventory"}), json!({"data":[]})));
+                exchange(&listener, &node, scope, calls).await?;
+                assert!(scope.routes);
+                assert_eq!(node.services.route_interest(None), Some(refresh));
+                assert_eq!(
+                    node.services.route_interest(Some("unrelated.service")),
+                    Some(false)
+                );
+                let peer = async {
+                    if refresh {
+                        respond(&listener, "refresh_routes", json!({})).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let (_, ready) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::try_join!(peer, node.refresh_routes())
+                })
+                .await??;
+                assert!(ready);
+                assert!(node.services.retained_routes.get().is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starting_an_offline_external_http_service_refreshes_only_its_route_events()
+    -> Result<()> {
+        let (home, node, listener) = inventory_node()?;
+        let slice = home.path().join("slice");
+        std::fs::create_dir(&slice)?;
+        let rows = |running: bool| {
+            json!([
+                {"unit":"reports.service","load":"loaded","active":if running {"active"} else {"inactive"},
+                 "sub":if running {"running"}else{"dead"}},
+                {"unit":"unrelated.service","load":"loaded","active":"active","sub":"running"}
+            ])
+        };
+        let peer = async {
+            let mut socket = operation(&listener, "system_units").await?;
+            let initial = json!({"data":rows(false),"system_states":true,"systemd_routes":["reports.service"]});
+            broker::write_packet(&mut socket, &serde_json::to_vec(&initial)?).await?;
+            respond(&listener, "inventory", json!([])).await?;
+            // External rules are also relevant after a reinstall without
+            // a panel database, when no app owns the disabled HTTP endpoint.
+            respond(&listener, "refresh_routes", json!({})).await?;
+            let status = node.service_call("services", json!({})).await?;
+            assert!(!status.to_string().contains("systemd_routes"));
+            assert!(!node.service("systemd:reports.service").await?.running);
+            std::fs::create_dir(slice.join("unrelated.service"))?;
+            respond(&listener, "system_states", rows(false)).await?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err()
+            );
+            std::fs::create_dir(slice.join("reports.service"))?;
+            respond(&listener, "system_states", rows(true)).await?;
+            respond(&listener, "refresh_routes", json!({})).await?;
+            assert!(node.service("systemd:reports.service").await?.running);
+            assert_eq!(
+                node.services.route_interest(Some("unrelated.service")),
+                Some(false)
+            );
+            node.services.invalidate();
+            assert_eq!(node.services.route_interest(Some("reports.service")), None);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = node.discover_from(&slice) => panic!("discovery ended early"),
+            result = tokio::time::timeout(Duration::from_secs(8), peer) => result??,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_startup_keeps_the_index_pending_and_resumes_only_unverified_manifests()
     -> Result<()> {
         use crate::deploy::{Deployment, Runtime};
@@ -1944,6 +2478,7 @@ mod tests {
         let peer = async {
             respond(&listener, "system_units", json!([])).await?;
             respond(&listener, "inventory", json!([])).await?;
+            respond(&listener, "has_custom_routes", json!(false)).await?;
             while node.metrics.inventory_version.load(Ordering::Acquire) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -2301,6 +2836,7 @@ mod tests {
         for data in [
             json!({"items":[row],"partial":true}),
             json!([row, row]),
+            json!([row,{"name":"other","container":"d".repeat(64),"state":"running"}]),
             json!([row,{"name":"other","container":"short","state":"exited"}]),
         ] {
             exchange(
@@ -2609,15 +3145,16 @@ mod tests {
         assert_eq!(schedule.deadline(), start + RECONCILE);
         assert_eq!(schedule.due(start + RECONCILE, false), Refresh::FULL);
         let next = start + RECONCILE;
-        assert!(schedule.cgroup(next, EventMask::CREATE, Some("docker-id.scope")));
-        assert!(schedule.cgroup(next, EventMask::DELETE, Some("sample.service")));
+        let inventory = Inventory::default();
+        assert!(schedule.cgroup(next, EventMask::CREATE, Some("docker-id.scope"), &inventory));
+        assert!(schedule.cgroup(next, EventMask::DELETE, Some("sample.service"), &inventory));
         assert_eq!(
             schedule.due(next + COALESCE, false),
             Refresh::event("docker.service").unwrap()
         );
-        assert!(schedule.cgroup(next, EventMask::Q_OVERFLOW, None));
+        assert!(schedule.cgroup(next, EventMask::Q_OVERFLOW, None, &inventory));
         assert_eq!(schedule.due(next + COALESCE, false), Refresh::FULL);
-        assert!(!schedule.cgroup(next, EventMask::IGNORED, None));
+        assert!(!schedule.cgroup(next, EventMask::IGNORED, None, &inventory));
         assert_eq!(schedule.due(next + COALESCE, false), Refresh::FULL);
         for invalidated in [false, true] {
             schedule.queue(next, Refresh::default());

@@ -74,11 +74,18 @@ async fn command(s: &Web, id: &str, action: &str, mut data: Value) -> Result<Val
     if !crate::node::Node::read_only(action) {
         data["request_id"] = json!(Uuid::new_v4());
     }
-    if id == "local" {
+    let reply = if id == "local" {
         s.node.call(action, data).await
     } else {
         s.fleet.call(id, action, &data).await
-    }
+    }?;
+    // Interactive service lists can display a temporary pause. Automated
+    // checks must never treat those empty rows as a new inventory.
+    ensure!(
+        action != "services" || reply["busy"] != true,
+        Msg("server.services.busy")
+    );
+    Ok(reply)
 }
 
 // Repeat only the local state transition. A stop request can still change
@@ -424,7 +431,13 @@ enum ReleaseDetails {
 }
 
 impl ReleaseDetails {
-    fn render(&self, language: crate::language::Language, title: &Text, period: &Value) -> String {
+    fn render(
+        &self,
+        language: crate::language::Language,
+        title: &Text,
+        period: &Value,
+        detected: Option<String>,
+    ) -> String {
         let label = |key| language.format(key, &json!({}));
         let mut lines = Vec::new();
         match self {
@@ -487,8 +500,56 @@ impl ReleaseDetails {
                 lines.push(label("delivery.review_catalog"));
             }
         }
+        if let Some(line) = detected {
+            lines.insert(2, line);
+        }
         lines.join("\n")
     }
+}
+
+// The journal owns the detection instant. In particular, a retry can see a
+// newer package check and a different set of eligible servers. Do one lookup
+// per announcement, never a search by title, label or version.
+fn detected_at(
+    db: &rusqlite::Connection,
+    event: Option<i64>,
+    page: crate::store::UpdatePage,
+    target: Option<&str>,
+    message: &Text,
+) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let Some(id) = event.filter(|id| *id > 0) else {
+        return Ok(None);
+    };
+    let row = db
+        .query_row(
+            "SELECT e.ts,t.meta FROM events e JOIN event_text t ON t.event_id=e.id
+         WHERE e.id=?1 AND e.kind='update' AND e.target IS ?2
+         AND typeof(e.ts)='integer' AND e.ts>0
+         AND typeof(t.meta)='text' AND length(CAST(t.meta AS BLOB))<=65536",
+            rusqlite::params![id, target],
+            |r| Ok((r.get::<_, i64>(0)?, crate::store::event_metadata(r, 1)?)),
+        )
+        .optional()?;
+    // Missing or damaged optional metadata must not suppress the notice.
+    Ok(row.and_then(|(ts, raw)| {
+        let meta = serde_json::from_str::<Value>(&raw?).ok()?;
+        (meta["destination"] == json!(page)
+            && meta["presentation"] == json!(message)
+            && time::OffsetDateTime::from_unix_timestamp(ts).is_ok())
+        .then_some(ts)
+    }))
+}
+
+fn detection_line(
+    language: crate::language::Language,
+    clock: &crate::notify::DisplayClock,
+    ts: i64,
+) -> String {
+    language.format(
+        "delivery.detected",
+        &json!({"value":clock.at(ts).render(language)}),
+    )
 }
 
 // Only the checked executor response contains the signed notes for the
@@ -773,7 +834,21 @@ async fn announce(
             }
             // Re-evaluate the release target and source until enqueue. Only
             // agents may still need a version after the panel has updated.
-            let render = |language| details.render(language, &message, &period);
+            let detected = detected_at(
+                &tx,
+                event_id,
+                page,
+                (kind == "catalog").then_some(node.as_str()),
+                &message,
+            )?;
+            let render = |language, clock: &crate::notify::DisplayClock| {
+                details.render(
+                    language,
+                    &message,
+                    &period,
+                    detected.map(|at| detection_line(language, clock, at)),
+                )
+            };
             let result = crate::notify::enqueue_period(
                 &tx,
                 routes.keys(),
@@ -1437,6 +1512,8 @@ async fn notifications(
     }
     let mut fresh = BTreeSet::new();
     let mut available = BTreeMap::new();
+    let mut first_check = None;
+    let mut same_check = true;
     let images = offers::linked_images(inv);
     for row in &inv.rows {
         if release_keys(&inv.node, &row.kind).is_some() {
@@ -1492,6 +1569,8 @@ async fn notifications(
                 .get(&offer.id)
                 .or_else(|| old.versions.get(&key));
             if replacement || previous.map(String::as_str) != Some(offer.version) {
+                let checked = row.checked.unwrap_or(inv.checked);
+                same_check &= *first_check.get_or_insert(checked) == checked;
                 fresh.insert(offer.id.clone());
             }
             if old.pending.is_empty() && !fresh.contains(&offer.id) {
@@ -1514,11 +1593,12 @@ async fn notifications(
     let period = digest(serde_json::to_vec(&(generation, &next))?);
     let node = inv.node.clone();
     let audit = update_summary(&name, &fresh, &available).map(|message| {
-        Store::announcement_writer(
+        let write = Store::announcement_writer(
             crate::store::UpdatePage::Updates,
             Some((&node, "check", "done")),
             &message,
-        )
+        );
+        (write, message)
     });
     // Detection, local history and per-recipient acknowledgements advance
     // in the same commit, including when a channel has no free slots.
@@ -1529,6 +1609,24 @@ async fn notifications(
                 crate::store::get::<Seen>(&tx, &key)?.unwrap_or_default() == old,
                 crate::language::Msg("server.automation.updates_changed")
             );
+            // Only a new batch with a common observation can be dated.
+            // A pending set stores offer IDs, not their detection instants.
+            let detected = if let Some((record, message)) = audit {
+                record(&tx)?;
+                if same_check {
+                    detected_at(
+                        &tx,
+                        Some(tx.last_insert_rowid()),
+                        crate::store::UpdatePage::Updates,
+                        Some(&node),
+                        &message,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut queued = Vec::new();
             let mut pending = BTreeMap::new();
             let sent = format!("available-sent:{node}");
@@ -1547,16 +1645,39 @@ async fn notifications(
                 // still offered. Drop only withdrawn and superseded IDs.
                 offers.retain(|id| next.contains_key(id) && next.get(id) == old.versions.get(id));
                 offers.extend(fresh.iter().cloned());
-                if let Some(message) = update_summary(&name, &offers, &available)
-                    && crate::notify::enqueue_update(&tx, &node, &channel, &message)?
-                {
-                    // A stale or failed source has no fresh description.
-                    // Keep its offer pending until the next successful read.
-                    offers.retain(|id| !available.contains_key(id));
-                    if offers.is_empty() {
-                        crate::store::put(&tx, &receipt, &period)?;
+                if let Some(message) = update_summary(&name, &offers, &available) {
+                    // Pending IDs without a current description are retained
+                    // for a later scan and do not enter this message.
+                    let at = detected.filter(|_| {
+                        offers
+                            .difference(&fresh)
+                            .all(|id| !available.contains_key(id))
+                    });
+                    let render = |language, clock: &crate::notify::DisplayClock| {
+                        let mut body = message.render(language);
+                        if let Some(at) = at {
+                            let end = body.find('\n').unwrap_or(body.len());
+                            body.insert_str(
+                                end,
+                                &format!("\n{}", detection_line(language, clock, at)),
+                            );
+                        }
+                        body
+                    };
+                    if crate::notify::enqueue_update(
+                        &tx,
+                        &node,
+                        &channel,
+                        crate::notify::Content::Localized(&render, None),
+                    )? {
+                        // A stale or failed source has no fresh description.
+                        // Keep its offer pending until the next successful read.
+                        offers.retain(|id| !available.contains_key(id));
+                        if offers.is_empty() {
+                            crate::store::put(&tx, &receipt, &period)?;
+                        }
+                        queued.push(channel.clone());
                     }
-                    queued.push(channel.clone());
                 }
                 if !offers.is_empty() {
                     pending.insert(channel, PendingUpdate { subscriber, offers });
@@ -1564,9 +1685,6 @@ async fn notifications(
             }
             if pending.is_empty() {
                 crate::store::put(&tx, &sent, &period)?;
-            }
-            if let Some(record) = audit {
-                record(&tx)?;
             }
             crate::store::put(
                 &tx,
@@ -1967,6 +2085,31 @@ pub(super) async fn run(s: Web) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn maintenance_does_not_consume_a_busy_service_list() -> Result<()> {
+        let (_home, s, _listener) = web_fixture().await?;
+        s.node.services.sources.write().await.mark_complete();
+        let _slot = s.node.jobs.acquire().await?;
+        s.node
+            .sync_instances
+            .store(true, std::sync::atomic::Ordering::Release);
+        for refresh in [true, false] {
+            let query = json!({"refresh":refresh});
+            let snapshot = s.node.call("services", query.clone()).await?;
+            assert_eq!(snapshot["busy"], true);
+            assert_eq!(snapshot["items"], json!([]));
+            let error = command(&s, "local", "services", query).await.unwrap_err();
+            assert_eq!(crate::problem::detail(&error).key, "server.services.busy");
+        }
+        s.node
+            .sync_instances
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(_slot);
+        let available = command(&s, "local", "services", json!({})).await?;
+        assert_eq!(available["items"].as_array().unwrap().len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn template_scans_share_only_matching_groups_and_charge_one_slot_per_repository() {
         let mut scan = TagChecks::default();
@@ -2184,7 +2327,12 @@ mod tests {
                 )?)
             })
             .await?;
-        assert_eq!(sent, text.english());
+        let detected = crate::util::utc_stamp(events[0]["ts"].as_i64().unwrap()).english();
+        assert_eq!(
+            sent,
+            text.english()
+                .replacen('\n', &format!("\nDetected  {detected}\n"), 1)
+        );
         assert!(sent.contains("work:prod · runner · Image changed under tag 2.1.0"));
         assert!(sent.contains("work:copy · app · Image changed under tag 2.1.0"));
         assert!(!sent.contains("n8nio/"));

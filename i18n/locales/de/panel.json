@@ -4567,6 +4567,7 @@
   "node_routes.review": "Änderung prüfen",
   "node_routes.changes": "Betroffene Routen",
   "node_routes.restart": "Traefik muss neu starten. Bestehende Verbindungen können abbrechen. Prüfen Sie danach das Panel und die anderen Websites.",
+  "node_routes.legacy_start": "Auf diesem Server läuft eine ältere Version. Änderungen an Routen können Traefik starten und weitere Websites zugänglich machen. Prüfen Sie vor der Bestätigung die aktivierten Routen.",
   "node_routes.impact": "Prüfen Sie den öffentlichen Zugang und das Ziel. Kontrollieren Sie danach das Panel und die anderen Websites. Der Dienst selbst läuft weiter.",
   "node_routes.detach": "Der Verkehr über diese Route kann ausfallen. Der Zieldienst und seine Daten bleiben erhalten.",
   "node_routes.revoke_help": "Beim Widerruf der Portfreigabe werden alle zugehörigen Routen gelöscht. Der Dienst und seine Daten bleiben erhalten.",

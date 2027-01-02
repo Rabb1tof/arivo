@@ -689,6 +689,7 @@ fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate
         }
     }
     if legacy_dashboard(version) {
+        crate::routes::guard_start(root).map_err(|_| crate::routes::START_PENDING)?;
         crate::routes::dashboard_rollback(root).map_err(|_| crate::routes::DASHBOARD_ROLLBACK)?;
     }
     Ok(guard)

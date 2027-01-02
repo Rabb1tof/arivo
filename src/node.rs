@@ -1032,7 +1032,14 @@ impl Node {
             | "traefik-apply"
             | "traefik-dashboard"
             | "traefik-dashboard-set" => {
-                if matches!(action, "traefik-apply" | "traefik-dashboard-set") {
+                // Refresh the private set of external systemd targets after
+                // a route edit, including when its reply is lost.
+                let _routes = matches!(action, "route-save" | "route-delete" | "traefik-apply")
+                    .then(|| self.services.changing());
+                if matches!(
+                    action,
+                    "route-save" | "traefik-apply" | "traefik-dashboard-set"
+                ) {
                     // Discovery must run even if a proxy change interrupted
                     // the executor before its first reply.
                     self.db.save("custom-routes", &true).await?;
@@ -1044,9 +1051,6 @@ impl Node {
                         data,
                     })
                     .await?;
-                if action == "route-save" {
-                    self.db.save("custom-routes", &true).await?;
-                }
                 if matches!(action, "ports-cancel" | "proxy-cancel")
                     || result["outcome"]["confirmed"] == false
                 {

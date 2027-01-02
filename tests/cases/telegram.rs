@@ -19,15 +19,12 @@ async fn menu_delivery(
     ch: &Channel,
     message: &str,
 ) -> Result<()> {
+    // This helper represents a current reply composed from the fixture's
+    // snapshot. Legacy queue tests below load their original metadata.
+    let mut wording = locales::Wording::for_tag("telegram", "en");
+    wording.chart_at = Some(node.metrics.latest.borrow().ts);
     let Delivery::Menu(ack) = sender
-        .deliver_telegram(
-            node,
-            fleet,
-            id,
-            ch,
-            message,
-            &locales::Wording::for_tag("telegram", "en"),
-        )
+        .deliver_telegram(node, fleet, id, ch, message, &wording)
         .await?
     else {
         bail!("Test menu not confirmed")
@@ -554,26 +551,145 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     }
     // A reply in the same menu slot still belongs to the old measurement.
     // Do not reuse the previous chart or show a legend in a text fallback.
-    db.save("tg-menu", &91).await?;
-    db.save(
-        "tg-photo",
-        &json!([91, now() / 60, "/status", "local", 6, "en", ""]),
-    )
+    let queued = now() - 3600;
+    db.run(move |db| {
+        db.execute(
+            "INSERT INTO deliveries(id,ts,channel,node,message,state,due,tries)
+             VALUES(90,?1,'telegram','local','Earlier reading','waiting',?1,0)",
+            [queued],
+        )?;
+        Ok(())
+    })
     .await?;
+    db.save("tg-menu", &91).await?;
     db.save("tg-reply:90", &"/status").await?;
-    let mut wording = locales::Wording::for_tag("telegram", "en");
-    wording.chart_at = Some(now() - 90);
-    wording.description = legend(en(), "/status", "");
-    let _ = n
-        .deliver_telegram(&node, &fleet, 90, &ch, "Earlier reading", &wording)
-        .await?;
-    let (op, body) = rx.try_recv()?;
-    assert_eq!(op, "sendMessage");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body)?["text"],
-        "Earlier reading"
-    );
+    for chart_at in [None, Some(now() - 90)] {
+        let mut photo = json!([91, queued / 60, "/status", "local", 6, "en"]);
+        let mut wording = locales::Wording::for_tag("telegram", "en");
+        if chart_at.is_some() {
+            photo.as_array_mut().unwrap().push(json!(""));
+            wording.description = legend(en(), "/status", "");
+        }
+        db.save("tg-photo", &photo).await?;
+        wording.chart_at = chart_at;
+        let _ = n
+            .deliver_telegram(&node, &fleet, 90, &ch, "Earlier reading", &wording)
+            .await?;
+        let (op, body) = rx.try_recv()?;
+        assert_eq!(op, "sendMessage");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?["text"],
+            "Earlier reading"
+        );
+    }
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_summary_queue_keeps_text_and_cached_images_after_restart() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("legacy.db");
+    let earlier = now() - 3600;
+    let original = crate::chart::cover(&super::super::channels::sample(earlier), earlier, None)?;
+    let encoded = STANDARD.encode(&original);
+    // The rc.2 receipt did not record the measurement instant. Both a
+    // resource summary and a cleanup preview could have a summary marker.
+    let saved = {
+        let db = Store::open(&file)?;
+        db.run(move |db| {
+            let mut rows = Vec::new();
+            for channel in ["telegram", "discord"] {
+                for (text, cached) in [
+                    ("Summary\nCPU  4%", false),
+                    ("Cleanup preview", false),
+                    ("Original retry", true),
+                ] {
+                    enqueue(db, channel, "local", text, false)?;
+                    let id = db.last_insert_rowid();
+                    db.execute(
+                        "UPDATE deliveries SET ts=?1,due=?1 WHERE id=?2",
+                        [earlier, id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO delivery_text(delivery_id,language) VALUES(?1,'en')",
+                        [id],
+                    )?;
+                    crate::store::put(
+                        db,
+                        &format!("delivery-words:{id}"),
+                        &json!({"tag":"en","note":"Legacy note","description":""}),
+                    )?;
+                    report_metadata(db, id, channel, "local", false)?;
+                    if cached {
+                        crate::store::put(db, &format!("delivery-image:{id}"), &encoded)?;
+                    }
+                    rows.push((id, channel, text, cached));
+                }
+            }
+            Ok(rows)
+        })
+        .await?
+    };
+    let db = Store::open(&file)?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    node.metrics
+        .latest
+        .send_replace(Arc::new(super::super::channels::sample(now())));
+    db.run(|db| {
+        let minute = now() / 60 * 60;
+        for i in 1..=15 {
+            db.execute(
+                "INSERT INTO samples(resolution,ts,series,cpu,ram,elapsed)
+                        VALUES(60,?1,'host',92,1200,60)",
+                [minute - i * 60],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    // A current chart really is available. The old delivery must never use it.
+    assert!(
+        media::picture(&node, &fleet, "local", "/status", 6, "")
+            .await
+            .is_some()
+    );
+    for (id, channel, text, cached) in saved {
+        let words = db
+            .run(move |db| locales::Wording::load(db, id, channel, "en"))
+            .await?;
+        assert_eq!(words.note, "Legacy note");
+        assert!(words.chart_at.is_none());
+        let picture = if channel == "discord" {
+            media::report_picture(&node, &fleet, id, 6, &words).await?
+        } else {
+            let selected = db
+                .load::<String>(&format!("tg-summary:{id}"))
+                .await?
+                .unwrap();
+            media::delivery_picture(&node, &fleet, id, &selected, "/status", 6, (en(), &words))
+                .await?
+        };
+        assert_eq!(picture.as_deref(), cached.then_some(original.as_slice()));
+        let stored = db
+            .run(move |db| {
+                Ok(
+                    db.query_row("SELECT message FROM deliveries WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .await?;
+        assert_eq!(stored, text);
+    }
+    let cover = locales::Wording::for_tag("telegram", "en");
+    assert!(
+        media::delivery_picture(&node, &fleet, 99, "local", "/start", 6, (en(), &cover))
+            .await?
+            .is_some()
+    );
     Ok(())
 }
 

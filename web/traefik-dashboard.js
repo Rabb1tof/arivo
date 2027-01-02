@@ -246,6 +246,23 @@ export async function dashboardPage(signal) {
     (!site || (node === 'local' && siteKey.test(site))) &&
     location.hash === '#traefik-dashboard/' + node + (site ? '/' + site : '');
   if (!valid) throw new MessageError(phrase('dashboard.denied'));
+  const { languageBeforeRedirect, languagePicker } = await import('./language-picker.js');
+  if (!(await languageBeforeRedirect(signal))) {
+    return {
+      view: card(
+        phrase('language.display'),
+        html`<div class="col">
+          ${languagePicker('profile')}
+          <div class="actions">
+            ${button('retry', phrase('dashboard.open'), { symbol: 'external' })}
+          </div>
+        </div>`,
+      ),
+    };
+  }
+  signal.throwIfAborted();
+  if (!current(node) || site !== state.tab || node !== state.id)
+    throw new MessageError(phrase('dashboard.denied'));
   if (!site) {
     // A login without sessionStorage must stay in the current document.
     if (!canResumeTab()) return temporaryPage(node, signal);

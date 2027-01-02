@@ -145,6 +145,7 @@ pub(crate) async fn check_guards() -> Result<()> {
     );
     let mut rules = serde_json::from_slice(&crate::runtime::read_limited(path, 16 * 1024 * 1024)?)?;
     if limit(&mut rules, root).await? {
+        crate::routes::guard_start(root)?;
         write_atomic(&root.join(crate::routes::REFRESH), b"1", 0o600)?;
         write_atomic(path, serde_json::to_vec(&rules)?, 0o444)?;
     }

@@ -15,6 +15,7 @@ import {
 
 let english,
   preferenceRequest,
+  profileWrite,
   generation = 0,
   selection = 0,
   device = '',
@@ -203,6 +204,7 @@ function reset() {
   generation++;
   selection++;
   preferenceRequest?.abort();
+  profileWrite = undefined;
   pending = retry = notice = '';
   retryDisplay = false;
   choosingEntry = '';
@@ -249,7 +251,7 @@ export async function accountLanguage(tag, interactive = false) {
     // A slow or lost preference reply must not keep the panel at "Connecting".
     if (device !== selected) remember(selected);
     tabChoice(deviceKey, selected);
-    void saveEntry(selected, ticket, attempt);
+    profileWrite = saveEntry(selected, ticket, attempt);
   } else if (display && display !== tag) {
     notice = phrase('language.tab');
   } else if (interactive || !device) {
@@ -281,6 +283,18 @@ async function saveEntry(tag, ticket, attempt) {
       sync();
     }
   }
+}
+
+// Ordinary sign-in remains nonblocking. A Dashboard bookmark is different
+// because it leaves this document and can cancel the request on navigation.
+export async function languageBeforeRedirect(signal) {
+  const task = profileWrite;
+  if (!task) return true;
+  await task;
+  signal.throwIfAborted();
+  if (task !== profileWrite) return false;
+  profileWrite = undefined;
+  return !retry || retryDisplay;
 }
 
 async function preference(action, data) {
@@ -384,7 +398,13 @@ async function change(tag, button) {
   }
 }
 
-on('choose-language', change);
+function selectProfileLanguage(tag, button) {
+  if (pending) return;
+  const task = change(tag, button);
+  if (signedIn() && pending) profileWrite = task;
+  return task;
+}
+on('choose-language', selectProfileLanguage);
 onChange('public-language', change);
 // A retry after a cross-tab catalog failure is still display-only.
-on('retry-language', (_, b) => (retryDisplay ? follow(retry) : change(retry, b)));
+on('retry-language', (_, b) => (retryDisplay ? follow(retry) : selectProfileLanguage(retry, b)));

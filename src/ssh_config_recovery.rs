@@ -279,6 +279,32 @@ impl Trial {
         Ok(edit)
     }
 
+    fn restored_files(&self) -> Result<()> {
+        ensure!(
+            host::read(&host::path(host::MAIN))? == self.ssh.before,
+            Msg("server.ssh.restore_failed")
+        );
+        if let Some(part) = &self.fragment {
+            ensure!(
+                host::read(&port::path(&part.name)?)? == part.change.before,
+                Msg("server.ssh.restore_port")
+            );
+        }
+        if let Some(change) = &self.pam {
+            ensure!(
+                host::read(&host::path(host::PAM))? == change.before,
+                Msg("server.ssh.restore_pam")
+            );
+        }
+        if let Some(edit) = self.socket_edit()? {
+            ensure!(
+                host::read(&port::socket_path(&edit.name)?)? == edit.before,
+                Msg("server.ssh.restore_port")
+            );
+        }
+        Ok(())
+    }
+
     fn kind(&self) -> &'static str {
         if self.user.is_empty() {
             "config"
@@ -707,45 +733,28 @@ async fn restore(root: &Path, mut trial: Trial, reason: &str) -> Result<()> {
     let service_live = host::live_for_restore().await?;
     let needs_switch =
         changed || trial.protection.is_none() || listening(&trial, service_live).await.is_err();
-    if needs_switch && let Some(socket) = &trial.socket {
-        socket
-            .activate(
-                trial.port,
-                service_live,
-                trial.ready == 0 || trial.machine != host::machine(root)?,
-            )
-            .await?;
-    } else if needs_switch && service_live {
-        host::reload().await?;
-        host::wait_ready(trial.port).await?;
-    }
+    let active_socket = if let Some(socket) = &trial.socket {
+        !needs_switch
+            || socket
+                .activate(
+                    trial.port,
+                    service_live,
+                    trial.ready == 0 || trial.machine != host::machine(root)?,
+                )
+                .await?
+    } else {
+        if needs_switch && service_live {
+            host::reload().await?;
+            host::wait_ready(trial.port).await?;
+        }
+        false
+    };
     if trial.method != "off"
         && let Some(change) = &trial.pam
     {
         change.restore(&pam)?;
     }
-    ensure!(
-        host::read(&main)? == trial.ssh.before,
-        crate::language::Msg("server.ssh.restore_failed")
-    );
-    if let Some(part) = &trial.fragment {
-        ensure!(
-            host::read(&port::path(&part.name)?)? == part.change.before,
-            crate::language::Msg("server.ssh.restore_port")
-        );
-    }
-    if let Some(change) = &trial.pam {
-        ensure!(
-            host::read(&pam)? == change.before,
-            crate::language::Msg("server.ssh.restore_pam")
-        );
-    }
-    if let Some(edit) = &socket_edit {
-        ensure!(
-            host::read(&port::socket_path(&edit.name)?)? == edit.before,
-            Msg("server.ssh.restore_port")
-        );
-    }
+    trial.restored_files()?;
     let listener = if trial.protection.is_some() && service_live {
         // A retry that needed no switch already checked the listener above.
         let verified = if needs_switch {
@@ -762,10 +771,29 @@ async fn restore(root: &Path, mut trial: Trial, reason: &str) -> Result<()> {
     };
     if let Some(change) = &trial.protection {
         change.restore().await?;
+        // The jail reload can outlast the first check. Keep recovery armed
+        // if the listener or files drifted. Never start a stopped daemon.
+        let verified = async {
+            listener?;
+            ensure!(host::live_for_restore().await? == service_live, DRIFT);
+            if service_live || active_socket {
+                listening(&trial, service_live).await?;
+            } else if let Some(socket) = &trial.socket {
+                let report = host::system_status(port::SOCKET_QUERY).await?;
+                ensure!(
+                    host::property(&report, "ActiveState") == Some("inactive")
+                        && &port::Socket::parse(&report, false)? == socket,
+                    DRIFT
+                );
+            }
+            trial.restored_files()
+        }
+        .await;
+        if verified.is_err() {
+            trial.rolling_back(root, ProtectionRollback::Started);
+        }
+        verified?;
     }
-    // Restore both files, but do not clear a live trial with an uncertain
-    // listener. At boot a stopped service has no live listener to attest.
-    listener?;
     clear(root, &trial, reason, service_live).await
 }
 
@@ -1001,18 +1029,26 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
         trial.remaining() > 0 && trial.machine == host::machine(root)?,
         DRIFT
     );
-    let snapshot = inspect(root, false).await?;
-    let (admin, target, reason) = trial.verify(Some(&snapshot));
-    ensure!(admin && target, reason.unwrap_or_else(|| DRIFT.into()));
-    if trial.verify_user != "root" {
-        sudo_stamp(&trial.verify_user).await?;
-    }
+    let check_login = async || -> Result<()> {
+        let snapshot = inspect(root, false).await?;
+        let (admin, target, reason) = trial.verify(Some(&snapshot));
+        ensure!(admin && target, reason.unwrap_or_else(|| DRIFT.into()));
+        if trial.verify_user != "root" {
+            sudo_stamp(&trial.verify_user).await?;
+        }
+        Ok(())
+    };
+    check_login().await?;
     // The journal, never a caller-provided flag, decides whether the
     // protection grant and the effective Fail2ban action need rechecking.
-    if let Some(change) = &trial.protection
-        && let Err(failure) = change.verify().await
-    {
-        return rollback(root, trial, failure).await;
+    if let Some(change) = &trial.protection {
+        if let Err(failure) = change.verify().await {
+            return rollback(root, trial, failure).await;
+        }
+        // The jail check runs several commands. The listener alone cannot
+        // prove an unchanged socket drop-in or a still-live control session.
+        check_login().await?;
+        change.verify_file()?;
     }
     ensure!(trial.remaining() > 0, DRIFT);
     clear(root, &trial, "confirmed", true).await

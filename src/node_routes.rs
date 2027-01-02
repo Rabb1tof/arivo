@@ -222,7 +222,7 @@ impl Rule {
     pub(crate) fn app_only(&self) -> bool {
         self.spec.kind != Kind::Dashboard && !self.spec.target.starts_with("grant:")
     }
-    fn grant(&self) -> Option<&str> {
+    pub(crate) fn grant(&self) -> Option<&str> {
         self.spec.target.strip_prefix("grant:")
     }
     fn check(&self, route: &Route) -> Result<()> {

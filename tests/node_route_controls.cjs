@@ -93,6 +93,7 @@ module.exports = async function nodeRoutes(browser) {
     response = 'ok',
     rules = [],
     grants = [],
+    running = true,
     network = true,
     dashboard = false,
     panelDomain = 'panel.example.org',
@@ -150,7 +151,7 @@ module.exports = async function nodeRoutes(browser) {
     can_dashboard: !reader,
     network_enabled: network,
     external_enabled: grantAccess,
-    running: true,
+    running,
     dashboard,
     panel_domain: panelDomain,
   });
@@ -523,14 +524,19 @@ module.exports = async function nodeRoutes(browser) {
     await route().waitFor({ state: 'detached' });
     grantAccess = false;
     dashboard = true;
+    running = false;
     await load();
     assert.equal(await by(action('node-route-grant')).count(), 0);
     await press(action('node-route-alias'));
     await field('host').fill('dashboard.example.org');
     await send(edit);
     await by(apply).getByText('panel.example.org', { exact: true }).first().waitFor();
+    await by(apply)
+      .getByText(/may start Traefik/)
+      .waitFor();
     assert.equal(plans.at(-1).change.rule.kind, 'dashboard');
     await cancel();
+    running = true;
     panelDomain = '';
     await load();
     assert.equal(await by(action('node-route-alias')).count(), 0);

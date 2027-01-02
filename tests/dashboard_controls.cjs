@@ -447,8 +447,36 @@ module.exports = async function dashboardControls(browser) {
     viewer = true;
     await page.goto(origin + '/#traefik-dashboard/local');
     await page.goto(origin + '/#traefik-dashboard/edge');
+    // Saving a choice made on the login screen can outlive sign-in.
+    // Keep a failed save actionable before leaving the panel document.
+    const preference = Promise.withResolvers();
+    const selected = [];
+    await page.route(root + 'auth/language', async (r) => {
+      const body = r.request().postDataJSON();
+      selected.push(body.language);
+      if (selected.length > 1) return r.fulfill({ json: body });
+      await preference.promise;
+      return r.fulfill({ status: 400, json: { error: 'Preference unavailable' } });
+    });
+    const locale = by('[data-language-picker=login] select');
+    await locale.selectOption('de');
+    await by('html[lang=de] [data-language-picker=login] select:enabled').waitFor();
+    const started = page.waitForRequest(root + 'auth/language');
     await by('[data-form=login] [name=password]').fill('disposable-reader-password-for-ui');
     await by('[data-form=login] [type=submit]').press('Enter');
+    await started;
+    await by('#side [data-action=account]').waitFor();
+    assert.equal(page.url(), origin + '/#traefik-dashboard/edge');
+    preference.resolve();
+    const retryLanguage = by('#view [data-action=retry-language]');
+    await retryLanguage.waitFor();
+    assert.deepEqual(selected, ['de']);
+    assert.equal(await by(frame).count(), 0);
+    await retryLanguage.press('Enter');
+    await retryLanguage.waitFor({ state: 'hidden' });
+    await by('#view .language-options[aria-busy=false]').waitFor();
+    assert.deepEqual(selected, ['de', 'de']);
+    await by('#view [data-action=retry]').press('Enter');
     await by(frame).waitFor();
     assert.equal(page.url(), origin + '/traefik.html#edge');
     await page.goto(origin + '/#proxy');

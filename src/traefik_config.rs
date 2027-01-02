@@ -634,6 +634,18 @@ impl Config {
     }
 }
 
+// Traefik 3.8.3 fills in "options": "default" on live HTTP TLS routers
+// when the Dashboard lists them. Keep all explicit TLS settings exact.
+fn default_http_tls(expected: &Value, actual: &Value) -> bool {
+    let (Some(wanted), Some(live)) = (expected.as_object(), actual.as_object()) else {
+        return false;
+    };
+    !wanted.contains_key("options")
+        && actual["options"] == "default"
+        && live.len() == wanted.len() + 1
+        && wanted.iter().all(|(k, v)| live.get(k) == Some(v))
+}
+
 pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
     for (protocol, section, raw) in [
         ("http", "routers", "routers"),
@@ -667,7 +679,10 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
             if section == "routers" {
                 for key in ["entryPoints", "rule", "service", "tls"] {
                     ensure!(
-                        item[key] == spec[key],
+                        item[key] == spec[key]
+                            || (protocol == "http"
+                                && key == "tls"
+                                && default_http_tls(&spec[key], &item[key])),
                         crate::language::Text {
                             key: "server.checks.field",
                             args: serde_json::json!({"key": key.to_string(),"raw": raw.to_string(),"id": id.to_string()})

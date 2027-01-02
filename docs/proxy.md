@@ -206,7 +206,9 @@ To use a dedicated name such as `https://dashboard.example.org/`, the owner sele
 
 Signing out or losing proxy permission ends access. Changing or removing the primary panel domain disables the binding. Check the new verified address before enabling it again. Switching off Dashboard closes its API and suspends the domain. Saved routes remain editable.
 
-After upgrading from a redirect-only version, open **Network → Proxy** and refresh the routes. Arivo can update a recognized active binding without restarting Traefik. If the warning persists, verify the primary domain and the saved Dashboard address. The owner can disable and re-enable that domain rule after reviewing the change. Keep using the panel link until the dedicated address works. Before rolling back, check `sudo arivo update status`. Resolve pending route changes first. If you have stopped Traefik, review the active Dashboard rule before choosing an older version.
+After upgrading from a redirect-only version, open **Network → Proxy** and refresh the routes. Arivo can update a recognized active binding without restarting Traefik. Background checks retry automatically. If the warning persists, verify the primary domain and the saved Dashboard address. Keep using the panel link until the dedicated address works.
+
+Before rolling back, check `sudo arivo update status`. Resolve pending route changes first. With Traefik running, the owner can disable and re-enable the Dashboard rule after reviewing the change. **Changing or deleting a rule can start a stopped proxy** and bring all remaining enabled sites online. Check the addresses in the plan. If Traefik must stay stopped, leave the rules in place and postpone rollback.
 
 <a id="проверка-и-восстановление-маршрутов"></a>
 

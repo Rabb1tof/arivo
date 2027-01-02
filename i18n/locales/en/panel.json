@@ -4567,6 +4567,7 @@
   "node_routes.review": "Review change",
   "node_routes.changes": "Affected routes",
   "node_routes.restart": "Traefik must restart. Open connections may drop. Check panel access and other sites after applying.",
+  "node_routes.legacy_start": "This server runs an older version. Editing routes may start Traefik and make other sites accessible. Check the enabled routes before confirming.",
   "node_routes.impact": "Review the public entry and destination. After applying, check the panel and other sites. The service itself keeps running.",
   "node_routes.detach": "Traffic using this route may stop. The destination service and its data will be kept.",
   "node_routes.revoke_help": "Revoking access removes every route using this port grant. The service itself and its data will be kept.",

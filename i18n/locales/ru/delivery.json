@@ -66,6 +66,7 @@
   "delivery.review_error": "Откройте «Журнал → События» на этом сервере и проверьте результат операции до повтора.",
   "delivery.server": "Сервер  {value}",
   "delivery.when": "Время  {value}",
+  "delivery.detected": "Обнаружено  {value}",
   "delivery.ssh_login": "Успешный вход по SSH",
   "delivery.ssh_failures": "Серия неудачных входов по SSH",
   "delivery.ssh_journal": "Пробелы в журнале SSH",

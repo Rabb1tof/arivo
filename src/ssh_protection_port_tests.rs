@@ -16,6 +16,7 @@ struct State {
     fail_reload: bool,
     config_changed: bool,
     filter_changed: bool,
+    on_check: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
     timers: usize,
     reloads: usize,
 }
@@ -59,6 +60,17 @@ impl Fixture {
 
     pub(crate) fn external_edit(&self) -> Result<()> {
         write_atomic(&self.file, "[sshd]\nport = 9999\n", 0o600)
+    }
+    pub(crate) fn edit_during_check(&self, file: &Path) {
+        let path = file.to_owned();
+        self.during_check(move || {
+            let body = fs::read_to_string(&path)?;
+            write_atomic(&path, format!("{body}# local edit\n"), 0o644)
+        });
+    }
+
+    pub(crate) fn during_check(&self, hook: impl FnOnce() -> Result<()> + Send + 'static) {
+        self.state.lock().unwrap().on_check = Some(Box::new(hook));
     }
 
     pub(super) fn file(&self) -> PathBuf {
@@ -124,6 +136,10 @@ impl Fixture {
     }
 
     pub(super) fn check_files(&self, raw: &str) -> Result<String> {
+        let hook = self.state.lock().unwrap().on_check.take();
+        if let Some(run) = hook {
+            run()?;
+        }
         ensure!(!self.state.lock().unwrap().filter_changed, FILTER);
         ensure!(
             existing()?.unwrap_or(self.initial).to_string() == raw,
@@ -645,6 +661,10 @@ async fn original_jail_stays_intact_if_ssh_fails_first_or_already_targets_the_re
         host.state.lock().unwrap().listener = Some(22);
         change.apply().await?;
         change.verify().await?;
+        change.verify_file()?;
+        write_atomic(&host.file, document(22), 0o600)?;
+        assert!(change.verify_file().is_err());
+        fs::remove_file(&host.file)?;
         change.restore().await?;
         let next = prepare(22, 2227).await?;
         host.state.lock().unwrap().bans = true;

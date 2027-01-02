@@ -267,6 +267,25 @@ pub(super) async fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn autostart() -> Result<bool> {
+    let response = output(
+        program("/usr/bin/systemctl").args([
+            "show",
+            "--property=UnitFileState",
+            "--value",
+            super::SERVICE,
+        ]),
+        8,
+        256,
+    )
+    .await?;
+    match std::str::from_utf8(&response)?.trim() {
+        "enabled" => Ok(true),
+        "disabled" => Ok(false),
+        _ => bail!(crate::language::Msg("server.gateway.unit_owner")),
+    }
+}
+
 pub(super) fn checked_state(status: &str, path: &str, installed: bool) -> Result<bool> {
     let name = path.rsplit('/').next().unwrap();
     let field = |key| {
