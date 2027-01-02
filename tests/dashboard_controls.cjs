@@ -297,6 +297,9 @@ module.exports = async function dashboardControls(browser) {
     await page.clock.fastForward(11000);
     await by(frame).waitFor({ state: 'detached' });
     await by('#dashboard-host [data-action=retry]').waitFor();
+    // Collect the standalone document before the panel replaces it.
+    // Chromium can discard the detached page's V8 script counters.
+    await coverage(true);
     allowed = true;
     await page.setViewportSize({ width: 1200, height: 840 });
     await page.goto(origin + '/#proxy');
