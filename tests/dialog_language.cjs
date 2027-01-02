@@ -1,15 +1,26 @@
 const assert = require('node:assert/strict');
 
-// Exercise the actual in-dialog picker without closing the reviewed action.
+// Simulate an account preference arriving while an unrelated dialog is open.
+// The real sidebar interaction, including a delayed save, lives in profile_languages.cjs.
 module.exports = async function chooseInDialog(page, tag) {
-  const menu = page.locator('dialog[open] [data-action=dialog-language]');
-  const selected = page.locator('dialog[open] [data-action=choose-language][data-id=' + tag + ']');
-  await menu.press('Enter');
-  await selected.press('Enter');
-  await page
-    .locator('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]')
-    .waitFor();
-  assert.equal(await selected.getAttribute('aria-pressed'), 'true');
-  await menu.press('Enter');
-  await selected.waitFor({ state: 'hidden' });
+  const dialogs = page.locator('dialog[open]');
+  const current = await dialogs.last().elementHandle();
+  assert.equal(
+    await dialogs.locator('[data-action=dialog-language], [data-language-picker]').count(),
+    0,
+  );
+  const language = await page.evaluate(async (tag) => {
+    const { currentLocale } = await import('/language.js');
+    if (tag !== currentLocale()) {
+      const { auth } = await import('/client.js');
+      const { accountLanguage } = await import('/language-picker.js');
+      const result = await auth('language', { language: tag });
+      if (result.language !== tag || !(await accountLanguage(tag)))
+        throw Error('Language unavailable');
+    }
+    return currentLocale();
+  }, tag);
+  assert.equal(language, tag);
+  assert.equal(await page.locator('html').getAttribute('lang'), tag);
+  assert(await current.evaluate((el) => el.isConnected && el.open));
 };

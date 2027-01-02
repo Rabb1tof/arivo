@@ -6,7 +6,7 @@
 **English** · [Русский](release-channels.ru.md)
 <!-- /arivo-languages -->
 
-1. Open **About → Updates · Panel and agents** or **Maintenance → Updates → Panel and agents**. The `#updates/panel` page shows the current version, channel, history and status of each node.
+1. Open **About → Update Arivo · panel and agents** or **Maintenance → Updates → Update Arivo**. The `#updates/panel` page shows the current version, channel, history and status of each node.
 2. Select **Prereleases** to check for published preview builds. A version marked **Prerelease** may contain bugs. For stable versions only, choose **Stable releases**.
 3. Review the version number and changes. If a new version is available, select the nodes you want. Confirm installation of the specified version. Scheduled checks and channel selection alone install nothing.
 4. Wait for the queue to finish. Arivo updates the selected panel first, then agents one at a time. An error stops the queue. Check the node before retrying. To restore the saved previous panel build, use the separate rollback action.
@@ -38,12 +38,23 @@ For [API and MCP](automation.md), use the updates area. Request the available ac
 | `release` | `{}` | Current version, channel, nodes and queue |
 | `release-track` | `{"track":"prerelease"}` | Save channel without installation |
 | `check-release` | `{}` | Check selected channel |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.20.0-rc.1","accept_prerelease":true}` | Start only for the selected node and verified version |
-| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.20.0-rc.1","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.20.0-rc.2","accept_prerelease":true}` | Start only for the selected node and verified version |
+| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.20.0-rc.2","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
 
 Substitute the actual checked version and authorized node IDs. Stable releases need no separate prerelease consent. The corresponding MCP operations are `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` and `panel_retry_release`.
 
 For a retry, request `release` again. Use `plan.id`, `plan.generation`, `plan.version` and `plan.track`. Steps are numbered from zero. `server` identifies the server for this step. A queue change blocks the retry before launch.
+
+<a id="переход-на-0200-rc2"></a>
+
+## Upgrade to 0.20.0-rc.2
+
+1. Back up the configuration, panel database and app data. Verify recovery access. If upgrading from before 0.20, also review the [image, volume and route precautions](#upgrade-to-0200-rc1).
+2. Select **Prereleases** and verify `0.20.0-rc.2`, or use [the installer from this release](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.2) with your existing installation mode. Update the panel first, then agents and executors. Each server uses the new SSH journal lookup after its own upgrade. Leave existing access and alert settings in place.
+3. Check sign-in, permissions, the active server and recent SSH events. On a server with SSH alerts enabled, compare CPU over similar intervals with similar activity. Check the executor and its children as well as the panel process.
+4. Open **Overview → Quick actions → Update Arivo** to review installed versions. A notice offering this very upgrade can still come from the older panel. New checks use the updated messages once the panel is upgraded. Existing queued messages retain their text and language.
+
+This patch introduces no new permissions or database migration. For a binary rollback, review `sudo arivo update status` first. The [compatibility limits from rc.1](#upgrade-to-0200-rc1) still apply when going back to older versions.
 
 <a id="переход-на-0200-rc1"></a>
 

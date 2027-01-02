@@ -111,7 +111,7 @@ module.exports = async ({ page, browser, nav, assertNoOverflow, languageEvent })
     const setLanguage = async (target, tag) => {
       const url = target.url();
       const position = await target.locator('.nodeSelect').inputValue();
-      await act(target, 'account');
+      await act(target, 'account-language');
       const selected = target.locator(
         'dialog[open] [data-action=choose-language][data-id="' + tag + '"]',
       );

@@ -123,7 +123,7 @@ module.exports = async function lifecycle(browser) {
   try {
     await go(open);
     const first = await send('stop', 'drop', 'Останавливаем');
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     for (const [tag, text] of [
       ['de', 'Wird gestoppt'],
       ['en', 'Stopping'],
@@ -153,7 +153,7 @@ module.exports = async function lifecycle(browser) {
     status = 'failed';
     await notice('failed').filter({ hasText: 'Инстанс не найден' }).waitFor();
     const finished = reads.length;
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     for (const [tag, message] of [
       ['de', 'Instanz nicht gefunden'],
       ['en', 'Instance not found'],

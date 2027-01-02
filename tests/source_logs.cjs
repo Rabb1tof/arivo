@@ -166,12 +166,8 @@ module.exports = async function sourceLogs(browser) {
       assert.match(before, /Straße · Mu\u0308nchen · ёлка/);
       const exportsBefore = api.commands('service-log-export').length;
       await by('#save-logs').click();
-      await action('dialog-language').click();
       for (const tag of ['de', 'en', 'ru']) {
-        await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-        await by(
-          'html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]',
-        ).waitFor();
+        await require('./dialog_language.cjs')(page, tag);
         assert.equal(await by('#log-search').inputValue(), 'STRASSE · München · ЁЛКА');
         assert.equal(await log.innerText(), before);
         assert.equal(reads.length, 2);
@@ -303,14 +299,12 @@ module.exports = async function sourceLogs(browser) {
     await by('#log-gaps').filter({ hasText: 'Сервис не найден' }).waitFor();
     const original = await log.innerText();
     await by('#save-logs').click();
-    await action('dialog-language').click();
     for (const [tag, label] of [
       ['de', 'Dienst nicht gefunden'],
       ['en', 'Service not found'],
       ['ru', 'Сервис не найден'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, tag);
       assert((await by('#log-gaps').innerText()).includes(label));
       assert.equal(await log.innerText(), original);
     }

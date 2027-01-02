@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::Command,
 };
@@ -1245,8 +1245,24 @@ pub(crate) fn ssh_peer(message: &str) -> Option<(std::net::IpAddr, u16)> {
     }
 }
 
+// A process name is useful for finding socket-activated sshd instances,
+// but only journald's unit attribution establishes the source of a row.
+pub(crate) fn ssh_source(row: &Value) -> bool {
+    let Some(unit) = row["_SYSTEMD_UNIT"].as_str() else {
+        return false;
+    };
+    matches!(unit, "ssh.service" | "sshd.service")
+        || unit
+            .strip_prefix("ssh@")
+            .and_then(|v| v.strip_suffix(".service"))
+            .is_some_and(|instance| !instance.is_empty() && !instance.contains('/'))
+}
+
 pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
+    if kind == "ssh" && !ssh_source(&v) {
+        return None;
+    }
     let msg = v["MESSAGE"].as_str()?;
     let result = match kind {
         "ssh" if msg.starts_with("Accepted ") => "accepted",
@@ -1332,23 +1348,99 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     }))
 }
 
-pub(crate) fn ssh_journal(limit: u16, since: &str, fields: &str) -> Command {
+pub(crate) fn ssh_query(since: &str, fields: &str) -> Command {
     let mut command = program("/usr/bin/journalctl");
     // On systemd 249, --since and --lines alone can return the oldest
     // part of the interval. Always select the newest records at the source.
     command.args([
         "--no-pager",
+        "--quiet",
         "--reverse",
         "--output=json",
-        &format!("--lines={limit}"),
         "--since",
         since,
-        &format!("--output-fields={fields}"),
-        "--unit=ssh.service",
-        "--unit=sshd.service",
-        "--unit=ssh@*.service",
+        &format!("--output-fields={fields},_SYSTEMD_UNIT"),
+        // A --unit glob enumerates historical unit names before --since
+        // takes effect. Use exact indexed matches, including the default
+        // slice of ssh@ instances and sshd workers in custom slices.
+        "_SYSTEMD_UNIT=ssh.service",
+        "_SYSTEMD_UNIT=sshd.service",
+        "+",
+        "_SYSTEMD_SLICE=system-ssh.slice",
+        "+",
+        "_COMM=sshd",
+        "_COMM=sshd-session",
+        "_COMM=sshd-auth",
     ]);
     command
+}
+
+// A process outside the SSH units can have the same name. Read newest first
+// and count only trusted rows, including the alert collector's sentinel.
+// The byte and time budgets cover every candidate, even discarded ones.
+async fn ssh_rows(
+    input: impl tokio::io::AsyncRead + Unpin,
+    mut remaining: usize,
+    result_limit: usize,
+    scan_limit: usize,
+) -> Result<(Vec<u8>, bool)> {
+    let mut reader = BufReader::new(input.take(scan_limit as u64 + 1));
+    let mut result = Vec::new();
+    let mut line = Vec::new();
+    let mut read = 0;
+    while remaining > 0 {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Ok((result, false));
+        }
+        read += n;
+        ensure!(read <= scan_limit, Msg("server.ops.response_size"));
+        let row: Value =
+            serde_json::from_slice(&line).map_err(|e| Msg("server.ssh.journal").because(e))?;
+        if ssh_source(&row) {
+            ensure!(
+                result.len() + n <= result_limit,
+                Msg("server.ops.response_size")
+            );
+            result.extend_from_slice(&line);
+            remaining -= 1;
+        }
+    }
+    Ok((result, true))
+}
+
+pub(crate) async fn ssh_journal(
+    limit: usize,
+    since: &str,
+    fields: &str,
+    secs: u64,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    let mut child = ssh_query(since, fields)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Msg("server.ops.command_missing").because(e))?;
+    let input = child.stdout.take().ok_or(Msg("server.ops.output"))?;
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        // Even a small history can follow a busy interval from other
+        // units. Keep the existing per-screen result limits and use the
+        // alert collector's maximum input budget for the stream.
+        let (rows, full) = ssh_rows(input, limit, cap, 4 * 1024 * 1024).await?;
+        if full {
+            // Stop the reader as soon as the requested history is complete.
+            let _ = child.kill().await;
+        } else {
+            ensure!(
+                child.wait().await?.success(),
+                Msg("server.ops.system_error")
+            );
+        }
+        Ok(rows)
+    })
+    .await
+    .map_err(|e| Msg("server.ops.timeout").because(e))?
 }
 
 async fn security() -> Result<Value> {
@@ -1364,11 +1456,13 @@ async fn security() -> Result<Value> {
         "-k",
         "--grep=IN=.*(SRC=|DPT=)",
     ]);
-    for (kind, mut c) in [
-        ("ssh", ssh_journal(120, "-24h", "MESSAGE")),
-        ("firewall", firewall),
+    let ssh = ssh_journal(120, "-24h", "MESSAGE", 5, 512 * 1024).await;
+    let ssh_unavailable = ssh.is_err();
+    for (kind, result) in [
+        ("ssh", ssh),
+        ("firewall", output(&mut firewall, 5, 512 * 1024).await),
     ] {
-        let Ok(raw) = output(&mut c, 5, 512 * 1024).await else {
+        let Ok(raw) = result else {
             continue;
         };
         rows.extend(
@@ -1376,12 +1470,48 @@ async fn security() -> Result<Value> {
                 .filter_map(|line| security_event(kind, line)),
         );
     }
+    // Keep the original array on success, including a genuinely empty
+    // journal. A failed SSH read must not discard the firewall rows.
+    if ssh_unavailable {
+        return Ok(json!({"ssh_unavailable":true,"items":rows}));
+    }
     Ok(json!(rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_limits_count_only_trusted_rows_but_charge_all_bytes() -> Result<()> {
+        let other = "{\"_COMM\":\"sshd\",\"_SYSTEMD_UNIT\":\"unrelated.service\"}\n".repeat(1100);
+        let first = "{\"_COMM\":\"sshd\",\"_SYSTEMD_UNIT\":\"ssh.service\"}\n";
+        let second = "{\"_COMM\":\"sshd-session\",\"_SYSTEMD_UNIT\":\"ssh@42.service\"}\n";
+        let input = format!("{other}{first}{other}{second}{first}");
+        let size = first.len() + second.len();
+        let (rows, full) = ssh_rows(input.as_bytes(), 2, size, input.len()).await?;
+        assert!(full);
+        assert_eq!(rows, format!("{first}{second}").as_bytes());
+        let (rows, full) = ssh_rows(input.as_bytes(), 4, input.len(), input.len()).await?;
+        assert!(!full);
+        assert_eq!(rows, format!("{first}{second}{first}").as_bytes());
+        assert!(
+            ssh_rows(input.as_bytes(), 2, size, other.len())
+                .await
+                .is_err()
+        );
+        assert!(
+            ssh_rows(input.as_bytes(), 2, size - 1, input.len())
+                .await
+                .is_err()
+        );
+        assert!(
+            ssh_rows(b"truncated".as_slice(), 1, 100, 100)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retained_route_check_counts_offline_rules_but_skips_parked_ones() -> Result<()> {
@@ -1534,7 +1664,7 @@ mod tests {
     fn journal_separates_successful_ssh_failed_auth_and_firewall_packets() {
         let row = |msg: &str| {
             serde_json::to_vec(&json!({
-                "MESSAGE": msg, "__REALTIME_TIMESTAMP": "1700000000123456"
+                "MESSAGE": msg, "__REALTIME_TIMESTAMP": "1700000000123456", "_SYSTEMD_UNIT":"ssh.service"
             }))
             .unwrap()
         };

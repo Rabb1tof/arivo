@@ -228,21 +228,22 @@ export async function projects(signal) {
 export function header(p, all, tab) {
   const instances = all.filter((e) => e.project === p.project);
   return html`<section class="projectHeader">
-    <div class="spread wrap">
-      <div class="row wrap">
+    <div class="project-toolbar">
+      <div class="project-identity row wrap">
         <button class="row projectTitle" data-action="project" data-id="${p.id}">
           ${badge(symbols[p.method])}<b>${p.project}</b></button
         >${instanceStatus(p)}
       </div>
+      ${select(
+        'instance',
+        phrase('common.instance'),
+        instances.map((v) => [v.id, v.instance + (v.branch ? ' · ' + v.branch : '')]),
+        p.id,
+        'switch-instance',
+      )}
       <div class="actions">
         ${state.accessVersion >= 7 && tab === 'project' && p.template && p.domains?.length && (!state.member || state.access?.role === 'owner') ? '' : serviceLink(p)}
-        ${select(
-          'instance',
-          phrase('common.instance'),
-          instances.map((v) => [v.id, v.instance + (v.branch ? ' · ' + v.branch : '')]),
-          p.id,
-          'switch-instance',
-        )}${button('go', phrase('audit.all_projects'), { id: 'projects', symbol: 'projects' })}
+        ${button('go', phrase('audit.all_projects'), { id: 'projects', symbol: 'projects' })}
       </div>
     </div>
     <nav class="switchView projectTabs">

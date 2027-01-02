@@ -202,6 +202,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       assert.equal(await by('dialog [name=q]').inputValue(), '8080');
       assert.equal(graphReads, before);
     }
+    // Escape in a focused search field clears the query. Dismiss from a result.
+    await act('map-pick', 'port').focus();
     await close();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     await shot('infrastructure-db');
@@ -239,7 +241,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert(await act('stop', app.id).isDisabled());
     assert.equal(await by('dialog[open]').count(), 0);
     const stopping = await act('stop', app.id).elementHandle();
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     for (const [language, label] of [
       ['de', 'Abhängigkeiten werden vor dem Stopp geprüft'],
       ['en', 'Checking dependencies before stopping'],
@@ -277,6 +279,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('map-destination').click();
     await act('stop', app.id).waitFor();
     await nav('overview');
+    await by('.quick-actions summary').click();
     await act('ssh-open').click();
     await by('[name=ssh-filter]').fill('develop');
     await act('ssh-user', 'develop').click();

@@ -247,20 +247,42 @@ module.exports = async function observation(browser) {
     await go('overview');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
-    const shortcuts = by('.starter-actions');
-    await shortcuts.waitFor();
+    const trigger = by('.quick-actions summary');
+    const shortcuts = by('.shortcut-groups');
     await by('#metric-grid').waitFor();
-    const noClipping = () =>
-      shortcuts.locator('button').evaluateAll((bs) =>
-        bs.every((b) => {
-          const r = b.getBoundingClientRect();
-          return (
-            r.y >= 0 &&
-            r.right <= innerWidth &&
-            r.bottom <= innerHeight &&
-            b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
-          );
+    assert.equal(await by('.quick-actions').count(), 1);
+    assert.equal(await by('#view .quick-actions, #view [data-action=linux-open]').count(), 0);
+    assert.equal(await shortcuts.isVisible(), false);
+    const modes = by('.overview-toolbar [data-action=mode]');
+    assert.equal(await modes.count(), 3);
+    assert(
+      await modes.evaluateAll((buttons) =>
+        buttons.every((button) => {
+          const range = document.createRange();
+          range.selectNodeContents(button.lastChild);
+          return range.getClientRects().length === 1;
         }),
+      ),
+      'view labels stay on one line on desktop',
+    );
+    await captureScreen(page, 'overview-clean');
+    await trigger.press('Enter');
+    await shortcuts.waitFor();
+    const noClipping = () =>
+      shortcuts.locator('button').evaluateAll(
+        (bs) =>
+          bs.length >= 10 &&
+          bs.every((b) => {
+            b.scrollIntoView({ block: 'nearest' });
+            const r = b.getBoundingClientRect();
+            return (
+              r.left >= 0 &&
+              r.y >= 0 &&
+              r.right <= innerWidth &&
+              r.bottom <= innerHeight &&
+              b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+            );
+          }),
       );
     assert(await noClipping());
     await captureScreen(page, 'overview-shortcuts');
@@ -273,6 +295,7 @@ module.exports = async function observation(browser) {
     await by('#arivo-release-heading:focus').waitFor();
     await go('overview');
     await size(360, 780);
+    await trigger.tap();
     await shortcuts.waitFor();
     await by('#metric-grid').waitFor();
     assert(await noClipping());
@@ -280,7 +303,32 @@ module.exports = async function observation(browser) {
     await fits();
     await size(320, 680);
     assert(await noClipping());
-    const sections = by('#view > nav[data-tabs=overview]');
+    for (const [width, height] of [
+      [320, 680],
+      [680, 320],
+    ]) {
+      await size(width, height);
+      assert(
+        await shortcuts.evaluate((list) => {
+          document.documentElement.style.fontSize = '32px';
+          window.scrollTo(0, 0);
+          list.scrollTop = list.scrollHeight;
+          const last = list.querySelector('[data-action=arivo-versions]');
+          const r = last.getBoundingClientRect();
+          return (
+            r.bottom <= innerHeight &&
+            r.left >= 0 &&
+            r.right <= innerWidth &&
+            last.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+          );
+        }),
+        'last action is reachable by scrolling only the open menu at 200% text',
+      );
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await size(320, 680);
+    await page.keyboard.press('Escape');
+    const sections = by('.overview-toolbar nav[data-tabs=overview]');
     const layout = () =>
       sections.evaluate((el) => [
         getComputedStyle(el).flexWrap,
@@ -293,14 +341,18 @@ module.exports = async function observation(browser) {
     assert.deepEqual(await layout(), initialLayout);
     await fits();
     await size(360, 780);
+    await trigger.tap();
     await locate('SSH-ключ пользователя Linux').tap();
     await by('#ssh-page [data-action=ssh-access-start]:focus').waitFor();
     await go('overview');
+    await trigger.tap();
     await locate('Ключ репозитория Git').tap();
     await by('[data-form=create-git-key] [name=url]:focus').waitFor();
     await page.keyboard.press('Escape');
+    assert(await trigger.evaluate((el) => document.activeElement === el));
     await size(780, 360);
     await fits();
+    await trigger.tap();
     await locate('Обновить Arivo').tap();
     await by('#arivo-release-heading:focus').waitFor();
     await fits();
@@ -341,7 +393,7 @@ module.exports = async function observation(browser) {
       ['en', 'CPU', 'GiB'],
       ['ru', 'Процессор', 'ГиБ'],
     ]) {
-      await act('account').click();
+      await act('account-language').click();
       await act('choose-language', language).press('Enter');
       await by(
         'html[lang=' + language + '] dialog [aria-pressed=true][data-id=' + language + ']',
@@ -564,6 +616,7 @@ module.exports = async function observation(browser) {
     await cost.getByText('Процесс агента · доля одного ядра').waitFor();
     assert.doesNotMatch(await cost.innerText(), /Процесс панели|worker|25\s*% сервера/);
     await go('overview');
+    await trigger.tap();
     assert(await locate('Ключ репозитория Git').isDisabled());
     assert(await locate('SSH-ключ пользователя Linux').isDisabled());
     assert.equal(await box.count(), 0);

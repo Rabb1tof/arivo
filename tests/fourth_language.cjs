@@ -89,9 +89,12 @@ async function live() {
     await page.goto(origin + '/#updates/panel');
     await by('[data-form=login]').waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'en');
-    assert.equal(await by('[data-language-picker] [data-id=pl]').count(), Number(supported));
+    const entry = by('[data-language-picker=login] select');
+    assert.equal(await entry.locator('option[value=pl]').count(), Number(supported));
     if (phase === 'primary') {
-      await choose('pl');
+      await entry.selectOption('pl');
+      await by('html[lang=pl] [data-language-picker=login] select:enabled').waitFor();
+      assert.equal(await entry.inputValue(), 'pl');
       assert.equal(await by('h1').innerText(), 'Zaloguj się do Arivo');
     }
     await by('[data-form=login] [name=name]').fill('owner');
@@ -103,7 +106,7 @@ async function live() {
     const history = by('.release-history details');
     await history.locator('summary').click();
     const before = [...releases];
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     const picker = by('dialog [data-language-picker]');
     await picker.waitFor();
     assert.equal(await picker.locator('[aria-pressed=true]').getAttribute('data-id'), previous);

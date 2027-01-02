@@ -1,6 +1,6 @@
 //! Edge-triggered rules. A persistent latch is acquired before dispatch.
 //! Lack of evidence is not recovery and cannot rearm a failed restart.
-use super::super::{offers, reminders};
+use super::super::{UpdateSummary, offers, reminders, server_name};
 use super::*;
 use crate::api::control;
 use crate::language::{Labels, Msg, Text};
@@ -218,6 +218,7 @@ impl DiskSample {
 struct Sample {
     active: bool,
     disk: Option<DiskSample>,
+    updates: Option<Text>,
     key: String,
     reason: Text,
     allowed: bool,
@@ -482,6 +483,7 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
         crate::language::Msg("server.automation.no_connection")
     );
     let mut disk = None;
+    let mut updates = None;
     let (active, key, reason, allowed) = match spec.signal.as_str() {
         "service" => {
             let inventory = command(s, node, "services", json!({"refresh":true})).await?;
@@ -565,7 +567,9 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
                 crate::language::Msg("server.automation.check_stale")
             );
             let muted_items = reminders(db, node).await?;
-            let items = offers::actionable(&inv, &muted_items);
+            let mut summary = UpdateSummary::default();
+            let items = offers::rule_offers(&inv, &muted_items, &mut summary);
+            updates = summary.message(server_name(&host, node));
             (
                 !items.is_empty(),
                 digest(serde_json::to_vec(&items)?),
@@ -580,6 +584,7 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
     Ok(Sample {
         active,
         disk,
+        updates,
         key,
         reason,
         allowed: allowed || spec.action == "notify",
@@ -614,7 +619,13 @@ pub(in crate::api) async fn check_proposal(s: &Web, id: Uuid, generation: u64) -
     Ok(())
 }
 
-async fn report(s: &Web, r: &Rule, status: &str, detail: Text) -> Result<()> {
+async fn report(
+    s: &Web,
+    r: &Rule,
+    status: &str,
+    detail: Text,
+    updates: Option<Text>,
+) -> Result<()> {
     let failed = matches!(status, "failed" | "revoked" | "unknown");
     let message = if status == "unknown" {
         Text {
@@ -654,6 +665,19 @@ async fn report(s: &Web, r: &Rule, status: &str, detail: Text) -> Result<()> {
         } else {
             "load"
         };
+        // Use the exact observation that fired the rule. A second inventory
+        // read could describe another release or a newly muted offer.
+        let body = if let Some(summary) = updates {
+            vec![
+                summary,
+                Text {
+                    key: "delivery.update_rule",
+                    args: json!({"name":r.spec.name}),
+                },
+            ]
+        } else {
+            vec![message]
+        };
         s.notify
             .scheduled(
                 &s.node.db,
@@ -661,7 +685,7 @@ async fn report(s: &Web, r: &Rule, status: &str, detail: Text) -> Result<()> {
                 topic,
                 format!("event-sent:{}", r.id),
                 json!([r.generation, status]),
-                message,
+                body,
             )
             .await?;
     }
@@ -679,9 +703,16 @@ pub(in crate::api) async fn decision_result(
         "unknown" => "server.trigger.uncertain",
         _ => "server.trigger.failed",
     });
-    finish(s, id, operation, state, message.into()).await
+    finish(s, id, operation, state, message.into(), None).await
 }
-async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: Text) -> Result<()> {
+async fn finish(
+    s: &Web,
+    id: Uuid,
+    operation: Uuid,
+    status: &str,
+    detail: Text,
+    updates: Option<Text>,
+) -> Result<()> {
     let r = {
         let _hold = s.maintenance.triggers.lock().await;
         let Ok(mut r) = read(s, id).await else {
@@ -695,7 +726,7 @@ async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: Text) 
         r.save(s).await?;
         r
     };
-    report(s, &r, status, detail).await
+    report(s, &r, status, detail, updates).await
 }
 enum Firing {
     Requested,
@@ -800,6 +831,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 pending.operation,
                 "unknown",
                 Msg("server.trigger.expired").into(),
+                None,
             )
             .await?;
         } else if pending.approval
@@ -812,6 +844,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 pending.operation,
                 "expired",
                 Msg("server.trigger.withdrawn").into(),
+                None,
             )
             .await?;
         }
@@ -822,7 +855,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
         return Ok(());
     };
     let sample = sample(s, &base.node, &base.spec).await;
-    let (r, pending) = {
+    let (r, pending, updates) = {
         let _hold = s.maintenance.triggers.lock().await;
         let mut r = read(s, id).await?;
         if r.paused || base.generation != r.generation || r.pending.is_some() {
@@ -849,7 +882,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 r.save(s).await?;
                 drop(_hold);
                 if notify {
-                    report(s, &r, "unknown", r.reason_text()).await?;
+                    report(s, &r, "unknown", r.reason_text(), None).await?;
                 }
                 return Ok(());
             }
@@ -861,7 +894,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             r.record_last(at, "revoked", r.reason_text(), false);
             r.save(s).await?;
             drop(_hold);
-            report(s, &r, "revoked", r.reason_text()).await?;
+            report(s, &r, "revoked", r.reason_text(), None).await?;
             return Ok(());
         }
         if !r.observe(&data, at) {
@@ -905,7 +938,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             true,
         );
         r.save(s).await?;
-        (r, pending)
+        (r, pending, data.updates)
     };
     let result = act(s, &r, &pending).await;
     match result {
@@ -929,6 +962,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 pending.operation,
                 if r.spec.dry_run { "test" } else { "done" },
                 message.into(),
+                updates,
             )
             .await
         }
@@ -942,6 +976,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 pending.operation,
                 "failed",
                 crate::problem::short_detail(&e, 240),
+                None,
             )
             .await
         }
@@ -960,7 +995,7 @@ async fn pause_revoked(s: &Web, base: &Rule) -> Result<()> {
     r.record_last(now(), "revoked", r.reason_text(), false);
     r.save(s).await?;
     drop(_hold);
-    report(s, &r, "revoked", r.reason_text()).await
+    report(s, &r, "revoked", r.reason_text(), None).await
 }
 
 async fn attached_nodes(s: &Web) -> Result<BTreeSet<String>> {
@@ -1289,6 +1324,81 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn update_rule_reports_the_firing_snapshot_once_and_prioritizes_important_packages()
+    -> Result<()> {
+        use crate::software::{Component, Inventory};
+        let (_dir, s, _socket) = super::super::super::jobs::guards::fixture().await?;
+        let db = &s.node.db;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+            "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+        )
+        .await?;
+        let mut snapshot = crate::metrics::Snapshot::default();
+        snapshot.host.name = "edge.example".to_owned();
+        s.node
+            .metrics
+            .latest
+            .send_replace(std::sync::Arc::new(snapshot));
+        let mut rows = Vec::new();
+        for i in 0..11 {
+            let mut row =
+                Component::new("package", &format!("package-{i}"), "1.2", "private-source");
+            row.arch = "amd64".into();
+            row.candidate("1.3");
+            row.important = i == 10;
+            if i == 0 {
+                row.checked = Some(now() - 3 * 86400);
+            }
+            if i == 1 {
+                db.save(
+                    "reminders:local",
+                    &json!({(row.key()):{"version":"1.3","until":now()+3600}}),
+                )
+                .await?;
+            }
+            rows.push(row);
+        }
+        db.save(
+            "versions:local",
+            &Inventory {
+                node: "local".into(),
+                checked: now(),
+                rows,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let mut r = rule();
+        r.spec = Spec {
+            name: "Ops".into(),
+            signal: "updates".into(),
+            delay: 0,
+            dry_run: false,
+            ..Default::default()
+        };
+        r.save(&s).await?;
+        once(&s, r.id).await?;
+        once(&s, r.id).await?;
+        let queue = s.notify.call(&s.node, "deliveries", json!({})).await?;
+        assert_eq!(queue.as_array().unwrap().len(), 1);
+        let body = field(&queue[0], "message");
+        assert!(body.starts_with("edge.example · Updates available (9), including important updates. Showing 8.\npackage-10:amd64 · Important system package · 1.2 → 1.3\n"), "{body}");
+        assert_eq!(body.matches("1.2 → 1.3").count(), 8);
+        assert!(body.ends_with("Maintenance → Updates.\nNotification rule · Ops"));
+        for excluded in [
+            "package-0:",
+            "package-1:",
+            "private-source",
+            "Condition met",
+        ] {
+            assert!(!body.contains(excluded));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn approval_receipt_has_one_result_and_independent_delivery_languages() -> Result<()> {
         use super::super::super::jobs::guards::fixture;
         let (_dir, s, _listener) = fixture().await?;
@@ -1481,6 +1591,7 @@ mod tests {
         Sample {
             active,
             disk: None,
+            updates: None,
             allowed: true,
             key: "stopped".into(),
             reason: Text::literal("Fixture"),

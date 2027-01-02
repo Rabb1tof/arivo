@@ -90,7 +90,7 @@ def check(previous, current):
         raise SystemExit("Use an isolated offline guest with assertions enabled")
     assert not Path("/etc/arivo").exists() and not Path(INSTALLED).exists()
     assert not root("ip", "route", "show", "default") and not root("ip", "-6", "route", "show", "default")
-    assert version(str(previous)) == "0.19.0-rc.1" and version(str(current)) == "0.20.0-rc.1"
+    assert version(str(previous)) == "0.19.0-rc.1" and version(str(current)) == "0.20.0-rc.2"
     with tempfile.TemporaryDirectory() as tmp, registry(Path(tmp)):
         work = Path(tmp)
         key = work / "test.pem"

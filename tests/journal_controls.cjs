@@ -90,14 +90,12 @@ module.exports = async function journalControls(page, nav) {
     await by('dialog [name=lines]').selectOption('500');
     const exports = await by('dialog [name=lines]').elementHandle();
     const before = streams;
-    await by('dialog [data-action=dialog-language]').click();
     for (const [tag, label] of [
       ['de', 'Systemjournal'],
       ['en', 'System journal'],
       ['ru', 'Системный журнал'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, tag);
       assert.equal(await exports.inputValue(), '500');
       assert.equal(await by('dialog form strong').innerText(), label);
       assert.equal(await search.inputValue(), 'unexpected trailer');
@@ -105,7 +103,6 @@ module.exports = async function journalControls(page, nav) {
       assert.equal(streams, before);
       assert.equal(downloads, 0);
     }
-    await by('dialog [data-action=dialog-language]').click();
     const [file] = await Promise.all([
       page.waitForEvent('download'),
       by('dialog [type=submit]').click(),

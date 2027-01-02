@@ -491,17 +491,6 @@
   }
 }
 
-@media (min-width: 981px) {
-  #head:has(.starter-actions) {
-    height: auto;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0;
-  }
-  #head:has(.starter-actions) .pagebar {
-    min-height: 76px;
-  }
-}
 .boot-rows b,
 .boot-rows small {
   display: block;
@@ -540,8 +529,7 @@
 }
 
 #head .pagebar,
-#head .headright,
-#head .mode {
+#head .headright {
   flex-wrap: wrap;
   max-width: 100%;
 }
@@ -549,40 +537,9 @@
 #head .headright {
   min-width: 0;
 }
-#head h1,
-#head .mode button,
-.starter-actions .btn {
+#head h1 {
   overflow-wrap: anywhere;
   white-space: normal;
-}
-#head .mode button {
-  flex: 1 1 auto;
-}
-.starter-actions {
-  margin: 0 0 16px;
-  flex-wrap: wrap;
-  align-items: stretch;
-}
-.starter-actions .btn {
-  font-size: 0.85rem;
-  white-space: normal;
-}
-@media (max-width: 620px) {
-  .starter-actions {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(calc(50% - 3px), 8.6rem)), 1fr));
-    gap: 6px;
-  }
-  .starter-actions .btn {
-    min-height: 44px;
-    padding: 7px;
-  }
-  .starter-actions .btn svg {
-    display: none;
-  }
-  .starter-actions small {
-    grid-column: 1/-1;
-  }
 }
 
 .setup.split:has(#instance-tools) .card {

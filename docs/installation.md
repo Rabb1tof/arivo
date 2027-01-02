@@ -12,9 +12,9 @@ Connect to the server over SSH. The following command selects the latest **stabl
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-To test **0.20.0-rc.1** after publication, use the command for [that exact tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1). On an existing server, check the [upgrade steps](release-channels.md#upgrade-to-0200-rc1) and [channel selection](release-channels.md) first.
+To test **0.20.0-rc.2** after publication, use the command for [that exact tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.2). On an existing server, check the [upgrade steps](release-channels.md#upgrade-to-0200-rc2) and [channel selection](release-channels.md) first.
 
-The 0.20.0-rc.1 installer defaults to English. Pass `--language ru` for Russian or `--language de` for German. [Choose a language before and after signing in](languages.md).
+The 0.20.0-rc.2 installer defaults to English. Pass `--language ru` for Russian or `--language de` for German. [Choose a language before and after signing in](languages.md).
 
 The interactive installer offers two ways to run Arivo.
 
@@ -56,7 +56,7 @@ The next option, **Install essential tools**, adds any missing components among 
 Example for a first prerelease installation with basic permissions and tools. Check that the tag has been published before running it. Access the panel locally or through an SSH tunnel.
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.1/install.sh | sh -s -- panel --native --local --profile basic --with-tools
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.2/install.sh | sh -s -- panel --native --local --profile basic --with-tools
 ```
 
 Set permissions locally on each node with `sudo arivo settings`. [Profiles, individual actions and upgrades](server-permissions.md).

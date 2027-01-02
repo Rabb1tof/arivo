@@ -6923,6 +6923,57 @@
     },
     "context": "Load has returned to normal. Both value and limit include the percent symbol."
   },
+  "delivery.preview_available": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Available prerelease. It has not been installed by this check."
+  },
+  "delivery.release_available": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Available stable release. It has not been installed by this check."
+  },
+  "delivery.named_panel": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Panel and host name, without any address supplied by the release."
+  },
+  "delivery.panel_version": {
+    "args": {
+      "panel": "text",
+      "current": "text",
+      "version": "text"
+    },
+    "context": "Panel, installed version and available version at the time of detection."
+  },
+  "delivery.agent_update": {
+    "args": {
+      "panel": "text"
+    },
+    "context": "The release applies to agents. The named server hosts the panel."
+  },
+  "delivery.catalog_revision": {
+    "args": {
+      "server": "text",
+      "revision": "text"
+    },
+    "context": "Server and exact revision number of the available template catalog."
+  },
+  "delivery.catalog_changes": {
+    "args": {
+      "templates": "text"
+    },
+    "context": "Up to eight changed template IDs. The list can be partial."
+  },
+  "delivery.update_rule": {
+    "args": {
+      "name": "text"
+    },
+    "context": "The notification comes from this user-defined update rule."
+  },
   "delivery.offline": {
     "args": {
       "server": "text"
@@ -8441,6 +8492,28 @@
       "current": "message",
       "version": "message"
     }
+  },
+  "server.versions.rebuilt": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "The image under the same tag changed. Do not promise a newer tag."
+  },
+  "server.versions.all": {
+    "args": {
+      "server": "text",
+      "count": "integer",
+      "details": "message"
+    },
+    "context": "The message includes all newly detected offers for this recipient."
+  },
+  "server.versions.all_important": {
+    "args": {
+      "server": "text",
+      "count": "integer",
+      "details": "message"
+    },
+    "context": "All newly detected offers for this recipient, including important updates."
   },
   "server.versions.compact": {
     "args": {

@@ -91,21 +91,14 @@
     overflow: hidden;
   }
 }
-.overview-actions,
-.server-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
 .server-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
+  min-width: 0;
+  gap: 8px;
 }
 .server-actions .btn,
-.overview-actions .btn {
+.shortcut-groups .btn {
   justify-content: flex-start;
   text-align: left;
   min-height: 40px;
@@ -115,8 +108,184 @@
   padding-inline: 11px;
 }
 .server-actions .btn svg,
-.overview-actions .btn svg {
+.shortcut-groups .btn svg {
   color: var(--soft);
+}
+#head:has(.quick-actions) {
+  height: auto;
+  min-height: 78px;
+}
+.pagebar:has(.quick-actions) {
+  position: relative;
+}
+.headleft:has(.quick-actions) {
+  flex-wrap: wrap;
+  gap: 18px;
+}
+.quick-actions {
+  position: relative;
+}
+.quick-actions > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  list-style: none;
+  cursor: pointer;
+  padding: 7px 13px;
+  font-size: 0.875rem;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.quick-actions > summary::-webkit-details-marker {
+  display: none;
+}
+.quick-actions > summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border: solid var(--soft);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.quick-actions[open] > summary::after {
+  transform: translateY(2px) rotate(225deg);
+}
+.quick-actions > summary:focus-visible {
+  outline: 2px solid var(--identity);
+  outline-offset: 3px;
+}
+.shortcut-groups {
+  position: absolute;
+  z-index: 4;
+  top: calc(100% + 8px);
+  left: 0;
+  width: min(44rem, 100%);
+  /* The containing block is the trigger on desktop and the entire
+     title row on phones, where the title and trigger can wrap. */
+  max-height: max(112px, calc(100dvh - 100% - 88px));
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: 0 14px 42px #0003;
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+}
+.shortcut-groups > section:first-child {
+  grid-row: span 2;
+  border-right: 1px solid var(--line);
+  padding-right: 12px;
+}
+.shortcut-groups > section:last-child {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.shortcut-groups h2 {
+  color: var(--muted);
+  font-size: 0.81rem;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+  margin: 3px 11px 6px;
+}
+.shortcut-groups .btn {
+  width: 100%;
+  border-color: transparent;
+  background: transparent;
+  gap: 10px;
+  padding-block: 7px;
+}
+.shortcut-groups .btn:not(:disabled):is(:hover, :focus-visible) {
+  color: var(--identity);
+  background: var(--idTint);
+}
+.overview-toolbar {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.overview-toolbar .switchView {
+  margin: 0 0 -1px;
+  border: none;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.overview-toolbar .mode {
+  margin-bottom: 9px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.overview-toolbar .mode button {
+  flex: 1 1 auto;
+}
+.overview-toolbar .mode button,
+.overview-toolbar .switchView button {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+@media (min-width: 1150px) {
+  .shortcut-groups {
+    width: min(38rem, 54vw);
+  }
+}
+@media (max-width: 1149px) {
+  .quick-actions {
+    position: static;
+  }
+  .shortcut-groups {
+    top: 100%;
+  }
+}
+@media (max-width: 980px) {
+  #head .headleft:has(.quick-actions) {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  #head .headright {
+    display: none;
+  }
+}
+@media (max-width: 760px), (min-width: 981px) and (max-width: 1090px) {
+  .overview-toolbar {
+    border-bottom: none;
+  }
+  .overview-toolbar .switchView {
+    width: 100%;
+    margin-bottom: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .overview-toolbar .mode {
+    margin-bottom: 0;
+  }
+}
+@media (max-width: 600px) {
+  .shortcut-groups {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 8px;
+  }
+  .shortcut-groups > section:first-child {
+    padding-right: 0;
+    border-right: none;
+  }
+  .shortcut-groups > section + section {
+    border-top: 1px solid var(--line);
+    padding-top: 6px;
+  }
+  .shortcut-groups .btn {
+    min-height: 44px;
+  }
+  .overview-toolbar .mode {
+    width: 100%;
+  }
 }
 .server-grid {
   display: grid;
@@ -185,18 +354,18 @@
   }
 }
 @media (max-width: 530px) {
-  #view > .switchView[data-tabs='overview'] {
+  #view .switchView[data-tabs='overview'] {
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 2px 8px;
   }
-  #view > .switchView[data-tabs='overview'] button {
+  #view .switchView[data-tabs='overview'] button {
     font-size: 0.82rem;
     padding: 6px 0 10px;
   }
 }
 @media (max-width: 369px) {
-  #view > .switchView[data-tabs='overview'] button {
+  #view .switchView[data-tabs='overview'] button {
     flex-basis: calc(50% - 5px);
   }
 }
@@ -245,44 +414,29 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@media (min-width: 671px) and (max-width: 1199px) {
-  .overview-actions:has(.btn:nth-child(6)) {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
 @media (max-width: 670px) {
   .server-grid .card.pad {
     padding: 16px;
   }
-  .server-actions,
-  .overview-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .server-actions .btn,
-  .overview-actions .btn {
+  .server-actions .btn {
     padding: 9px;
     font-size: 0.86rem;
     gap: 6px;
     min-height: 44px;
   }
-  .server-actions .btn:only-child,
-  .overview-actions .btn:only-child {
+  .server-actions .btn:only-child {
     grid-column: 1/-1;
     max-width: 100%;
   }
 }
 @media (max-width: 385px) {
-  .server-actions .btn,
-  .overview-actions .btn {
+  .server-actions .btn {
     gap: 5px;
     padding-inline: 6px;
   }
 }
 @media (max-width: 359px) {
-  .server-actions .btn svg,
-  .overview-actions .btn svg {
+  .server-actions .btn svg {
     display: none;
   }
 }

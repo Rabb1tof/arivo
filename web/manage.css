@@ -134,6 +134,7 @@ input[readonly] {
 }
 .projectHeader {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 27px;
 }
 .btn[data-action='remove-instance'] {
@@ -214,14 +215,41 @@ input[readonly] {
   display: block;
   margin-top: 3px;
 }
-.projectHeader label.field {
-  grid-template-columns: minmax(0, 1fr);
+.project-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 22px;
 }
-.projectHeader select {
+.project-identity,
+.project-toolbar .projectTitle,
+.project-toolbar .btn {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.project-toolbar label.field {
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  gap: 10px;
+}
+.project-toolbar select {
   width: auto;
-  max-width: 220px;
+  min-height: 38px;
+  padding-block: 7px;
+  font-size: 0.9rem;
+  max-width: min(18rem, 29vw);
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.project-toolbar .actions {
+  margin-left: auto;
+  min-width: 0;
 }
 .projectTabs {
   overflow-x: auto;
@@ -380,20 +408,24 @@ form .error:not(:empty) {
   .editor {
     grid-template-columns: minmax(0, 1fr);
   }
-  .projectHeader select {
-    max-width: 210px;
-  }
 }
 @media (max-width: 680px) {
   .deployment .actions .btn {
     flex-grow: 1;
   }
-  .projectHeader > div > .actions {
+  .project-toolbar label.field,
+  .project-toolbar .actions {
     width: 100%;
-    justify-content: space-between;
   }
-  .projectHeader select {
-    max-width: 45vw;
+  .project-toolbar .actions .btn {
+    flex: 1 1 8rem;
+    justify-content: center;
+    min-height: 44px;
+  }
+  .project-toolbar select {
+    max-width: 100%;
+    width: 100%;
+    min-height: 44px;
   }
   .projectTabs {
     gap: 15px;
@@ -438,9 +470,6 @@ form .error:not(:empty) {
 @media (max-width: 400px) {
   .editor .grid2 {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .projectHeader select {
-    max-width: 41vw;
   }
   .deployment .actions .btn {
     padding-inline: 7px;
@@ -501,9 +530,6 @@ form .error:not(:empty) {
   }
   .section-head .actions .btn {
     flex-grow: 1;
-  }
-  .projectHeader .projectTitle {
-    overflow-wrap: anywhere;
   }
 }
 .editor[data-mode='simple'] {

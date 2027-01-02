@@ -6,13 +6,13 @@
 
 <!-- arivo-languages -->
 [English](README.md) · **Русский**
-<!-- source-sha256: d3824ce6228081c25799489376aa0759d72b234f45ea2287d948e73b0cbc0caf translation-sha256: 868b92483593fbfd79d911380abab561af70bc79aa47f6ec81fae298479a6419 -->
+<!-- source-sha256: 433471f01647f34cc5709d29dfe09bd48d5e61c44546209431757e9ed56ca862 translation-sha256: cdbc5e0792968ddefe8abb4f1491b6e9570856497d4deb97430081978743a887 -->
 <!-- /arivo-languages -->
 
 <p align="center">Управление Linux-серверами, приложениями и доступом из одной панели.</p>
 <p align="center">
   <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Стабильный выпуск" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1"><img alt="Тестовая версия 0.20.0-rc.1" src="https://img.shields.io/badge/preview-0.20.0--rc.1-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.2"><img alt="Тестовая версия 0.20.0-rc.2" src="https://img.shields.io/badge/preview-0.20.0--rc.2-e47634"></a>
   <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Проверки ветки main" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="./LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
@@ -26,12 +26,12 @@
 
 ![Обзор сервера. Выбор машины, графики нагрузки и запущенные проекты](docs/overview.png)
 
-*Пример русскоязычной панели из прежней версии. В 0.20.0-rc.1 [английский, русский или немецкий язык](docs/languages.ru.md) можно выбрать отдельно для своей учётной записи и каждого получателя уведомлений.*
+*Пример русскоязычной панели из прежней версии. В 0.20.0-rc.2 [английский, русский или немецкий язык](docs/languages.ru.md) можно выбрать отдельно для своей учётной записи и каждого получателя уведомлений.*
 
 Arivo работает на вашем сервере. Панель показывает нагрузку и состояние служб, разворачивает приложения из Git, готовых образов и локальных файлов, управляет обновлениями и резервными копиями. К одной панели можно подключить несколько серверов.
 
 > [!NOTE]
-> В **предрелизе 0.20.0-rc.1** можно выбирать [теги образов для каждого инстанса](docs/templates.ru.md#теги-образов), проверять связанные сервисы вместе и управлять [маршрутами Traefik](docs/proxy.ru.md#маршруты-traefik-на-сервере) всего сервера. Для входа в Dashboard используется сеанс панели. Перед обновлением сохраните копии конфигурации, базы и данных приложений. [Порядок обновления и ограничения отката](docs/release-channels.ru.md#переход-на-0200-rc1).
+> **Предрелиз 0.20.0-rc.2** снижает нагрузку при наблюдении за SSH, помогает восстановить загрузку страниц и уточняет сообщения об обновлениях. Можно выбирать [теги образов для каждого инстанса](docs/templates.ru.md#теги-образов), проверять связанные сервисы вместе и управлять [маршрутами Traefik](docs/proxy.ru.md#маршруты-traefik-на-сервере) всего сервера. Для входа в Dashboard используется сеанс панели. Перед обновлением сохраните копии конфигурации, базы и данных приложений. [Порядок обновления и ограничения отката](docs/release-channels.ru.md#переход-на-0200-rc2).
 
 ## Установка
 
@@ -43,10 +43,10 @@ Arivo работает на вашем сервере. Панель показы
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Предрелиз 0.20.0-rc.1** · для тестового сервера после [публикации выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1)
+**Предрелиз 0.20.0-rc.2** · для тестового сервера после [публикации выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.2)
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.1/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.2/install.sh | sh
 ```
 
 Обе команды запускают скрипт из GitHub. Чтобы проверить файл до исполнения, используйте команду с закреплённой контрольной суммой из [описания выпуска](https://github.com/Rabb1tof/arivo/releases).

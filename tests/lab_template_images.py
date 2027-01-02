@@ -431,7 +431,7 @@ def run(previous, current):
     require_guest()
     assert os.environ.get("ARIVO_LAB_VM") == "yes" and not Path("/etc/arivo").exists()
     assert not Path(INSTALLED).exists() and not root("ip", "route", "show", "default")
-    assert version(str(previous)) == "0.19.0-rc.1" and version(str(current)) == "0.20.0-rc.1"
+    assert version(str(previous)) == "0.19.0-rc.1" and version(str(current)) == "0.20.0-rc.2"
     with tempfile.TemporaryDirectory() as workdir, registry(Path(workdir)) as (server, images):
         work = Path(workdir)
         key = work / "key.pem"

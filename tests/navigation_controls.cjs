@@ -193,8 +193,13 @@ module.exports = async function navigationControls(browser) {
     await page.goto(origin + '/#overview');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
-    await by('.overview-actions [data-action=linux-open]').waitFor();
-    await by('.overview-actions [data-action=linux-groups]').waitFor();
+    const shortcuts = by('.quick-actions summary');
+    await shortcuts.press('Enter');
+    await by('.quick-actions [data-action=linux-open]').waitFor();
+    await by('.quick-actions [data-action=linux-groups]').waitFor();
+    await page.keyboard.press('Escape');
+    assert(await shortcuts.evaluate((el) => el === document.activeElement));
+    assert.equal(await by('.quick-actions[open]').count(), 0);
     assert.equal(await by('#side .brand + .server-switch .nodeSelect').count(), 1);
     const menu = by('.nodeSelect');
     await menu.press('Enter');

@@ -10,6 +10,13 @@ Version links lead to GitHub milestones. Issue numbers lead to scenarios and acc
 
 All builds published in this cycle are prereleases. Milestones 0.15.0 and 0.16.0 merged through separate PRs without installable releases. Their capabilities are part of cumulative 0.17.0. [Installation and channel selection](release-channels.md).
 
+## 0.20.0-rc.2 · SSH monitoring, page recovery and notifications
+
+[Upgrade steps and rollback](release-channels.md#upgrade-to-0200-rc2)
+
+- Check [SSH events](ssh.md) without repeatedly scanning the full list of historical service names. Recover interrupted page loads and preserve the selected server.
+- Use [Quick actions](operations.md#panel-updates-and-keys) on Overview, choose the [display language](languages.md) in the sidebar and review [update messages](operations.md#notification-delivery) for each destination.
+
 ## 0.20.0-rc.1 · App updates and server routes
 
 [Upgrade steps and rollback](release-channels.md#upgrade-to-0200-rc1)

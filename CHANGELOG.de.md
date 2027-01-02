@@ -4,6 +4,15 @@
 
 [English](CHANGELOG.md) · [Русский](CHANGELOG.ru.md) · **Deutsch**
 
+## v0.20.0-rc.2
+
+- Beim Abruf aktueller SSH-Ereignisse durchsucht Arivo nicht mehr bei jeder Abfrage alle Dienstnamen im Journal. Das reduziert regelmäßige CPU-Spitzen auf Servern mit umfangreichem Journal.
+- Das Panel reiht gleichzeitige Anfragen nach Dateien der Oberfläche in eine Warteschlange ein. Bei einer Unterbrechung können Sie die Seite ohne F5 erneut laden. Beim Wiederverbinden werden Änderungen nicht wiederholt.
+- Unter „Übersicht → Schnellzugriff“ finden Sie Serverwerkzeuge, Schlüssel und Updates. Im Projektkopf steht die Instanzauswahl neben dem Projektnamen. Die Schaltflächen für den Dienst sind ausgerichtet.
+- Die Anzeigesprache wählen Sie in der Seitenleiste. Die Anmeldung und die Ersteinrichtung haben eine kompakte Sprachauswahl. Jedes Benachrichtigungsziel behält seine eigene Sprache.
+- Update-Hinweise nennen das Ziel und bekannte Versionen, beschreiben die Änderungen und zeigen den Weg zur Prüfung. Bei offiziellen Arivo-Versionen können geprüfte Auszüge und ein Link erscheinen. Bereits eingereihte Nachrichten behalten ihren Text.
+- Vorabversion zum Testen. Sichern Sie Konfiguration, Panel-Datenbank und App-Daten. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Die SSH-Optimierung gilt für jeden aktualisierten Server. Die Einschränkungen für die Rückkehr von 0.20.0-rc.1 gelten weiterhin.
+
 ## v0.20.0-rc.1
 
 - Vorabversion zum Testen. Sichern Sie Konfiguration, Datenbank des Panels und App-Daten. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Die Rückkehr zu einer Version ohne Unterstützung für gespeicherte Image-Tags ist gesperrt, solange die aktuelle oder vorherige App-Version einen solchen Tag verwendet.

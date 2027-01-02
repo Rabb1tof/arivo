@@ -1,13 +1,5 @@
 import { I, $, esc } from './icons.js';
-import {
-  Phrase,
-  materialize,
-  setText,
-  availableLocales,
-  phrase,
-  joinText,
-  errorText,
-} from './language.js';
+import { Phrase, materialize, setText, phrase, joinText, errorText } from './language.js';
 export { $ };
 export { number, bytes, stamp, shownStamp, duration } from './format.js';
 
@@ -268,39 +260,18 @@ export function toast(text) {
   }
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
 }
-export function dialogLanguageButton() {
-  return availableLocales('panel').length > 1 && !document.body.classList.contains('first-run')
-    ? html`<button
-        type="button"
-        class="btn ghost icon"
-        data-action="dialog-language"
-        aria-expanded="false"
-        aria-label="${phrase('language.display')}"
-        title="${phrase('language.display')}"
-      >
-        ${icon('language', 18)}
-      </button>`
-    : '';
-}
 export function dialog(title, content, hint = '') {
   const d = $('#modal');
   hideHelp();
   const dismiss = iconButton('close', phrase('action.close'), 'close', '', 'ghost');
-  const languages = dialogLanguageButton();
   paint(
     d,
     html`<div class="spread mb">
         <h2 id="modal-title">${title}</h2>
-        ${
-          hint || languages
-            ? html`<div class="modal-tools">${dismiss}${hint ? help(hint) : ''} ${languages}</div>`
-            : dismiss
-        }
+        <div class="modal-tools">${dismiss}${hint ? help(hint) : ''}</div>
       </div>
-      ${languages ? html`<div data-dialog-languages hidden></div>` : ''} ${content}`,
+      ${content}`,
   );
-  if (d.querySelector('[data-language-picker]'))
-    d.querySelector('[data-action="dialog-language"]')?.remove();
   // showModal focuses the first control only when opening a new dialog.
   if (d.open) d.querySelector('[data-action="close"]').focus({ preventScroll: true });
   else d.showModal();

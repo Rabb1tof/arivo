@@ -138,9 +138,9 @@ module.exports = async function pseudoLanguage(browser) {
 
     const menu = button(t['navigation.menu']);
     await menu.press('Enter');
-    const account = by('#side [data-action=account]');
-    await account.scrollIntoViewIfNeeded();
-    await account.press('Enter');
+    const changeLanguage = by('#side [data-action=account-language]');
+    await changeLanguage.scrollIntoViewIfNeeded();
+    await changeLanguage.press('Enter');
     const profile = by('dialog [data-language-picker=profile]');
     await profile.waitFor();
     await checkLayout(page, 'pseudo-profile');
@@ -152,6 +152,12 @@ module.exports = async function pseudoLanguage(browser) {
       assert.equal(await option.getAttribute('aria-pressed'), 'true');
       if (tag !== 'en') await checkLayout(page, tag + '-profile');
     }
+    await page.keyboard.press('Escape');
+    await profile.waitFor({ state: 'hidden' });
+    await focused(changeLanguage);
+    const account = by('#side [data-action=account]');
+    await account.press('Enter');
+    await checkLayout(page, 'pseudo-account');
     const end = button(t['account.end_sessions'], by('dialog'));
     await end.press('Enter');
     const dialog = page.getByRole('dialog', { name: t['account.end_panel_prompt'] });
@@ -162,7 +168,7 @@ module.exports = async function pseudoLanguage(browser) {
       t['account.end_panel_effect'] + ' ' + t['account.end_warning'],
     );
     await checkLayout(page, 'pseudo-warning');
-    for (const key of ['language.display', 'action.cancel', 'account.end_all']) {
+    for (const key of ['action.cancel', 'account.end_all']) {
       await page.keyboard.press('Tab');
       await focused(button(t[key], dialog));
     }

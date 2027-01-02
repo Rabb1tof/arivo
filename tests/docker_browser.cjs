@@ -123,7 +123,7 @@ module.exports = async function dockerBrowser(browser) {
     await page.goto(origin + '/#services');
     const note = by('#inventory-warning');
     await note.filter({ hasText: 'Нет данных systemd' }).waitFor();
-    await action('account').click();
+    await action('account-language').click();
     const initialReads = reads;
     for (const [tag, warning] of [
       ['de', 'Keine systemd-Daten verfügbar.'],
@@ -196,14 +196,12 @@ module.exports = async function dockerBrowser(browser) {
     await row('done').locator('[data-action=service-menu]').click();
     await action('service-power').click();
     const pinned = await action('confirm').elementHandle();
-    await action('dialog-language').click();
     for (const [tag, state, health, title, verb] of [
       ['de', 'Läuft', 'fehlgeschlagen', 'done starten?', 'Starten'],
       ['en', 'Running', 'health check failed', 'Start done?', 'Start'],
       ['ru', 'Запущен', 'проверка Docker не прошла', 'Запустить done?', 'Запустить'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, tag);
       assert.equal(await by('#modal-title').innerText(), title);
       assert.equal(await pinned.innerText(), verb);
       await page.setViewportSize({ width: 320, height: 740 });

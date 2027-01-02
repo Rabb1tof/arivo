@@ -156,11 +156,10 @@ pub async fn inspect(data: &Value) -> Result<Value> {
     cmd.args(["-T", "-C", &criteria]);
     let mut passwd = program("/usr/bin/passwd");
     passwd.args(["--status", "--", &q.user]);
-    let mut journal = ssh_journal(500, "-24h", "MESSAGE");
     let (effective, password, history) = tokio::join!(
         output(&mut cmd, 5, 256 * 1024),
         output(&mut passwd, 4, 8192),
-        output(&mut journal, 5, 2 * 1024 * 1024)
+        ssh_journal(500, "-24h", "MESSAGE", 5, 2 * 1024 * 1024)
     );
     let raw =
         String::from_utf8(effective.map_err(|error| rules_error(error, Path::new("/run/sshd")))?)?;
@@ -231,7 +230,7 @@ mod tests {
             "/bin/bash",
             "L",
         );
-        let raw = json!({"MESSAGE":"Failed password for alice from 192.0.2.1 port 50000 ssh2","__REALTIME_TIMESTAMP":"1234567890000"});
+        let raw = json!({"_SYSTEMD_UNIT":"ssh.service","MESSAGE":"Failed password for alice from 192.0.2.1 port 50000 ssh2","__REALTIME_TIMESTAMP":"1234567890000"});
         reply["events"] = json!(recent(raw.to_string().as_bytes(), &q));
         for (tag, denied, password) in [
             ("en", "explicitly blocks", "rejected the password"),
@@ -292,6 +291,7 @@ mod tests {
             .rev()
             .map(|i| {
                 json!({
+                    "_SYSTEMD_UNIT":"ssh@lab.service",
                     "MESSAGE":"Accepted password for alice from 192.0.2.1 port 5022 ssh2",
                     "__REALTIME_TIMESTAMP":(i * 1_000_000).to_string()
                 })
@@ -312,7 +312,7 @@ mod tests {
             "Failed password for alice from 192.0.2.2 port 5012 ssh2",
             "Failed password for bob from 192.0.2.1 port 5012 ssh2",
         ]
-        .map(|m| json!({"MESSAGE":m,"__REALTIME_TIMESTAMP":"1234567890000"}).to_string())
+        .map(|m| json!({"_SYSTEMD_UNIT":"sshd.service","MESSAGE":m,"__REALTIME_TIMESTAMP":"1234567890000"}).to_string())
         .join("\n");
         let rows = recent(lines.as_bytes(), &query());
         assert_eq!(rows.len(), 1);

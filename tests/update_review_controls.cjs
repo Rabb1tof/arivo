@@ -169,10 +169,7 @@ module.exports = async (browser) => {
       ['en', 'Template catalog', 'Built-in · 1.2.3', 'compatibility'],
       ['ru', catalog.name, 'Встроенный · 1.2.3', 'совместимости'],
     ]) {
-      await by('dialog [data-action=dialog-language]').click();
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
-      await by('dialog [data-action=dialog-language]').click();
+      await require('./dialog_language.cjs')(page, tag);
       assert.equal(await by('#modal-title').innerText(), title);
       const review = await by('dialog [data-component-view]').innerText();
       assert(

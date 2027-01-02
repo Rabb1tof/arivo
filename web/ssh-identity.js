@@ -26,7 +26,7 @@ import {
   joinText,
   currentLocale,
 } from './language.js';
-import { languagePicker } from './language-picker.js';
+import { entryHeader } from './language-picker.js';
 import { state, panel, signedIn, responseError } from './client.js';
 import { nodeName } from './targets.js';
 import { openSection } from './server-nav.js';
@@ -573,12 +573,7 @@ function offerFrame(title, content) {
   paint(
     '#view',
     html`<section class="fr-box sign-in ssh-offer">
-      <div class="fr-cover">
-        <div class="fr-word">
-          <img alt="" width="42" height="42" src="/panel.svg" /><b>Arivo</b>
-        </div>
-        ${languagePicker('invitation')}
-      </div>
+      ${entryHeader('invitation')}
       <div>
         <div id="firstRunForm">
           <h1>${title}</h1>

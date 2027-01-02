@@ -6,7 +6,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 const installed = '2.0.0',
   next = '2.1.0-rc.3',
   old = '1.8.4';
-const panelBuild = '0.20.0-rc.1';
+const panelBuild = '0.20.0-rc.2';
 const polishFallback =
   'Brak zweryfikowanego tłumaczenia tej wersji. Wyświetlamy opis w języku angielskim.';
 const text = {
@@ -184,15 +184,8 @@ module.exports = async function releaseLanguages(browser) {
       await page.keyboard.press('Escape');
       await by('dialog[open]').waitFor({ state: 'hidden' });
     };
-    const set = async (tag) => {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').press('Enter');
-      await by('html[lang=' + tag + '] dialog [aria-pressed=true][data-id=' + tag + ']').waitFor();
-    };
-    const choose = async (tag) => {
-      await action('account').click();
-      await set(tag);
-      await close();
-    };
+    const choose = (tag) => require('./draft_language.cjs')(page, tag);
+    const set = (tag) => require('./dialog_language.cjs')(page, tag);
     const expectNotes = async (version, tag) => {
       const list = edition(version).locator('.release-changes');
       assert.equal(await list.getAttribute('lang'), tag);
@@ -229,7 +222,6 @@ module.exports = async function releaseLanguages(browser) {
     assert.equal(await guide.getAttribute('target'), '_blank');
     assert.equal(await guide.getAttribute('rel'), 'noopener noreferrer');
     assert.equal((await second.by('dialog b').innerText()).split(' · ')[0], panelBuild);
-    await second.action('dialog-language').press('Enter');
     for (const [locale, language, pageName, label] of [
       ['de', 'en', 'README.md', /Handbuch.*English/],
       ['ru', 'ru', 'README.ru.md', /Руководство.*Русский/],
@@ -242,7 +234,6 @@ module.exports = async function releaseLanguages(browser) {
       assert.equal(await second.by('dialog').getByRole('link', { name: label }).count(), 1);
     }
     assert.deepEqual(second.calls, [['release', {}]]);
-    await second.action('dialog-language').press('Enter');
     await second.page.setViewportSize({ width: 320, height: 680 });
     await second.by('dialog .wordmark').press('Tab');
     assert(await guide.evaluate((el) => el === document.activeElement));
@@ -311,7 +302,6 @@ module.exports = async function releaseLanguages(browser) {
     await second.expectNotes(next, 'de');
     await action('plan-release').click();
     await by('dialog strong').filter({ hasText: 'unstable' }).waitFor();
-    await action('dialog-language').click();
     await set('de');
     await by('dialog strong').filter({ hasText: 'instabil' }).waitFor();
     assert.match(await by('#modal-title').innerText(), /2\.1\.0-rc\.3/);

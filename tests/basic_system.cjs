@@ -150,6 +150,7 @@ module.exports = async function accessSystem(browser) {
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
+    await by('.quick-actions summary').click();
     assert(await act('find-linux-key').isDisabled());
     assert(await act('deploy-key').isEnabled());
     await by('[aria-label="Почему недоступно · Ключ пользователя Linux"]').focus();
@@ -164,7 +165,7 @@ module.exports = async function accessSystem(browser) {
       ['en', 'Basic profile', 'SSH settings'],
       ['ru', 'Базовый профиль', 'Настройки SSH'],
     ]) {
-      await act('account').click();
+      await act('account-language').click();
       await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
       await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
       await page.keyboard.press('Escape');

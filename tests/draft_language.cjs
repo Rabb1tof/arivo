@@ -1,9 +1,8 @@
 const assert = require('node:assert/strict');
 
-// Switch from the account menu with the real editor left open underneath.
+// Switch from the sidebar with the real editor left open underneath.
 module.exports = async function chooseForDraft(page, tag) {
-  const account = page.locator('[data-action=account]:visible').first();
-  await account.press('Enter');
+  await page.locator('#side [data-action=account-language]').press('Enter');
   const picker = page.locator('dialog[open] [data-language-picker]');
   const choice = picker.locator('[data-action=choose-language][data-id=' + tag + ']');
   await choice.press('Enter');
