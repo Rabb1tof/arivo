@@ -28,6 +28,7 @@ import {
   open,
   requireHttps,
   secure,
+  sshBusy,
   permitted,
   backupSelector,
   connection,
@@ -52,7 +53,7 @@ const yes = (key, text) =>
 export function credentials(ctx) {
   const { info, config, user } = ctx;
   if (!info || !ctx.owner || !login(info)) return '';
-  const writable = secure() && !config?.pending;
+  const writable = secure() && !sshBusy(ctx);
   const showKeys = Array.isArray(info.keys);
   const allowPasswords =
     permitted(ctx, 'ssh-password') &&
@@ -63,13 +64,13 @@ export function credentials(ctx) {
     ${!secure() ? html`<p class="warn">${phrase('ssh_key.https')}</p>` : ''}
     ${ctx.accessError ? html`<p role="status" class="warn break">${ctx.accessError}</p>` : ''}
     <div class="actions">
-      ${!config?.pending ? primary('ssh-new-key', phrase('ssh.add_key'), 'plus') : ''}
+      ${!sshBusy(ctx) ? primary('ssh-new-key', phrase('ssh.add_key'), 'plus') : ''}
       ${writable && info.key_management ? inviteButton(user) : ''}
       ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', phrase('terminal.review')) : ''}
-      ${!config?.pending ? button('ssh-terminal', phrase('ssh_users.web'), { symbol: 'terminal' }) : ''}
+      ${!config?.pending ? button('ssh-terminal', phrase(config?.protection_recovery ? 'terminal.client' : 'ssh_users.web'), { symbol: 'terminal' }) : ''}
     </div>
     ${config?.pending ? '' : connection(ctx)}
-    ${!config?.pending && !info.key_management && config?.settings && !config.settings.managed_keys ? html`<small>${phrase('ssh_key.first')}</small>` : ''}
+    ${!sshBusy(ctx) && !info.key_management && config?.settings && !config.settings.managed_keys ? html`<small>${phrase('ssh_key.first')}</small>` : ''}
     ${
       account || (writable && allowPasswords)
         ? html`<div class="ssh-access-options">
@@ -141,7 +142,7 @@ export function credentials(ctx) {
                 </div>`,
             )}
           </div>`
-        : showKeys && info.key_management && !config?.pending
+        : showKeys && info.key_management && !sshBusy(ctx)
           ? html`<small>${phrase('ssh_key.public')}</small>`
           : ''
     }
@@ -166,7 +167,7 @@ export function connections(ctx) {
               >
               ${!s.terminable ? html`<small>${displayFields(s, 'reason').reason}</small>` : ''}
             </div>
-            ${secure() && s.terminable && !ctx.config?.pending ? button('ssh-session-end', phrase('ssh_key.end'), { id: s.session, kind: 'danger' }) : ''}
+            ${secure() && s.terminable && !sshBusy(ctx) ? button('ssh-session-end', phrase('ssh_key.end'), { id: s.session, kind: 'danger' }) : ''}
           </div>`,
       )}
     </div>`,
@@ -241,11 +242,11 @@ function inputKey() {
 export async function newKey(replacing) {
   const ctx = current();
   if (!ctx.owner || !ctx.info || !login(ctx.info)) return;
-  if (!secure() || !ctx.info.key_management || ctx.config?.pending) {
+  if (!secure() || !ctx.info.key_management || sshBusy(ctx)) {
     const c = ctx.config;
     const prepare =
       secure() &&
-      !c?.pending &&
+      !sshBusy(ctx) &&
       c?.settings &&
       c.settings.publickey !== false &&
       c.timed_keys !== false &&
@@ -259,24 +260,26 @@ export async function newKey(replacing) {
         ${
           !secure()
             ? html`<p>${phrase('ssh_key.protected')}</p>`
-            : c?.pending
-              ? html`<p>${phrase('terminal.pending')}</p>`
-              : c?.settings?.publickey === false
-                ? html`<p>${phrase('ssh_key.enable')}</p>`
-                : c?.timed_keys === false
-                  ? html`<p>${phrase('ssh_key.upgrade')}</p>`
-                  : !permitted(ctx, 'ssh-admin')
-                    ? html`<p>${phrase('ssh_key.need_access')}</p>
-                        ${accessNote(accessIssue('ssh-admin'), { open: true, refresh: false })}`
-                    : html`<p class="break">
-                          ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || phrase('ssh_key.check')}
-                        </p>
-                        <p>${phrase('ssh_key.admin')}</p>
-                        <div>
-                          ${button('ssh-reload', phrase('ssh_key.again'), { symbol: 'rotate' })}
-                        </div>`
+            : c?.protection_recovery
+              ? html`<p>${c.reason}</p>`
+              : c?.pending
+                ? html`<p>${phrase('terminal.pending')}</p>`
+                : c?.settings?.publickey === false
+                  ? html`<p>${phrase('ssh_key.enable')}</p>`
+                  : c?.timed_keys === false
+                    ? html`<p>${phrase('ssh_key.upgrade')}</p>`
+                    : !permitted(ctx, 'ssh-admin')
+                      ? html`<p>${phrase('ssh_key.need_access')}</p>
+                          ${accessNote(accessIssue('ssh-admin'), { open: true, refresh: false })}`
+                      : html`<p class="break">
+                            ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || phrase('ssh_key.check')}
+                          </p>
+                          <p>${phrase('ssh_key.admin')}</p>
+                          <div>
+                            ${button('ssh-reload', phrase('ssh_key.again'), { symbol: 'rotate' })}
+                          </div>`
         }
-        ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', phrase('ssh_key.temporary'))}</div>` : ''}
+        ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !sshBusy(ctx) ? html`<div>${button('ssh-grant', phrase('ssh_key.temporary'))}</div>` : ''}
       </div>`,
     );
     return;

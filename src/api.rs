@@ -23,6 +23,8 @@ use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 #[path = "control.rs"]
 mod control;
+#[path = "dashboard/session.rs"]
+mod dashboard_session;
 #[path = "maintenance.rs"]
 mod maintenance;
 
@@ -38,6 +40,7 @@ struct Web {
     access: crate::access::Access,
     connections: Arc<Semaphore>,
     assets: Arc<AssetQueue>,
+    dashboards: Arc<dashboard_session::Views>,
     streams: Arc<Semaphore>,
     transition: watch::Sender<Option<ProxyTransition>>,
     control: control::Control,
@@ -90,6 +93,7 @@ pub async fn router(
         access,
         connections: Arc::new(Semaphore::new(32)),
         assets: Default::default(),
+        dashboards: Default::default(),
         streams: Arc::new(Semaphore::new(20)),
         transition: watch::channel(None).0,
         control: control::Control::default(),
@@ -356,6 +360,21 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     let Some(host) = normalize_host(&mut req) else {
         return error(StatusCode::FORBIDDEN, Msg("server.api.host"));
     };
+    // The Dashboard origin is never a panel origin. Isolate its two POSTs
+    // and the unprivileged frame before the application router sees them.
+    if matches!(req.uri().path(), "/traefik-view" | "/traefik-read")
+        || req.uri().path() == "/traefik-frame"
+            && !s
+                .access
+                .permits(&host, req.extensions().get::<TlsListener>().is_some(), peer)
+    {
+        return tokio::time::timeout(
+            Duration::from_secs(20),
+            dashboard_session::hosted(&s, &host, peer, req),
+        )
+        .await
+        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response());
+    }
     if let Some(listener) = req.extensions().get::<HttpIpListener>() {
         if host != listener.0 || !s.access.http_permits(&host) {
             return error(StatusCode::FORBIDDEN, Msg("server.api.http_off"));
@@ -414,25 +433,16 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
             return unauthorized();
         }
     }
-    // The frame has no session, assets or node data. Its opaque origin
-    // cannot read the panel or access the network. The parent supplies
-    // only verified code and authorized results through a private channel.
+    if req.uri().path() == "/traefik-launch" {
+        return tokio::time::timeout(
+            Duration::from_secs(20),
+            dashboard_session::relay(&s, &host, req),
+        )
+        .await
+        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response());
+    }
     if req.uri().path() == "/traefik-frame" && req.method() == axum::http::Method::GET {
-        let nonce = crate::util::random_token(24);
-        let policy = format!(
-            "default-src 'none'; script-src 'nonce-{nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"
-        );
-        let script = include_str!("dashboard/frame.js");
-        return (
-            [
-                ("content-security-policy", policy.as_str()),
-                ("x-frame-options", "SAMEORIGIN"),
-                ("referrer-policy", "no-referrer"),
-                ("x-content-type-options", "nosniff"),
-                ("cache-control", "no-store"),
-            ],
-            axum::response::Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Traefik Dashboard</title><body><div id="root"></div><script nonce="{nonce}">{script}</script></body></html>"#)),
-        ).into_response();
+        return dashboard_session::frame();
     }
     let trace = crate::trace::Trace::from_peer(audit_ip, agent);
     let mut res = trace.scope(next.run(req)).await;
@@ -836,6 +846,8 @@ impl FromRequest<Web> for OperationInput {
     }
 }
 
+static DASHBOARD_SLOTS: Semaphore = Semaphore::const_new(6);
+
 async fn dashboard_request(s: &Web, g: &Grant, node: &str, action: &str, data: Value) -> Response {
     let write = action == "traefik-dashboard-set";
     let allowed = || async move {
@@ -862,14 +874,27 @@ async fn dashboard_request(s: &Web, g: &Grant, node: &str, action: &str, data: V
         }
         crate::dashboard::write(data, send).await
     } else {
-        static SLOTS: Semaphore = Semaphore::const_new(6);
-        let Ok(_slot) = SLOTS.try_acquire() else {
+        let Ok(_slot) = DASHBOARD_SLOTS.try_acquire() else {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 Msg("server.request.connections"),
             );
         };
-        crate::dashboard::read(&data, send).await
+        if data.get("resource").and_then(Value::as_str) == Some("authorize") {
+            return tokio::time::timeout(
+                Duration::from_secs(20),
+                dashboard_session::authorize(s, g, node, &data),
+            )
+            .await
+            .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response());
+        }
+        let Ok(result) =
+            tokio::time::timeout(Duration::from_secs(20), crate::dashboard::read(&data, send))
+                .await
+        else {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        };
+        result
     };
     // Logouts, grant revocations and group changes during a remote read
     // must take effect before returning even the last chunk to the browser.
@@ -907,6 +932,11 @@ async fn call(
         if member.role != "owner" {
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
+    }
+    // Only the owner's interactive list can display saved configuration
+    // during a write. Internal inventory and grant checks need current data.
+    if action == "projects" {
+        data = json!({"display_pending":true});
     }
     if matches!(action.as_str(), "template-plan" | "template-apply")
         && data.get("review_expires").is_some()

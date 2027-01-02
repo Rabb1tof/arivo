@@ -132,17 +132,17 @@ async function run(browser) {
     await by('svg.spark path').first().waitFor({ state: 'attached' });
     assert.equal(await by('.metric').count(), 4);
     const otpStep = Math.floor(Date.now() / 30000);
-    // Temporary setup language never overwrites the account default.
-    assert.equal(await by('html').getAttribute('lang'), 'en');
+    // The setup selection is saved only after successful activation.
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await by('#side [data-action=account-language]').click();
+    await by('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(await by('dialog [data-action=retry-language]').isVisible(), false);
     await chooseLanguage('de');
     await shot('profile-language-de');
     await chooseLanguage('ru');
     await page.keyboard.press('Escape');
     await by('dialog[open]').waitFor({ state: 'hidden' });
-    console.log(
-      'ok  anonymous language choice is isolated and owner profile saves on the live API',
-    );
+    console.log('ok  setup language persists and owner profile saves on the live API');
     await page.setViewportSize({ width: 2560, height: 1280 });
     for (const expanded of [true, false]) {
       const rail = by('#side [data-action=rail]');
@@ -177,7 +177,8 @@ async function run(browser) {
     const fresh = await page.context().newPage();
     await fresh.goto(data.url);
     await fresh.locator('[data-form=login]').waitFor();
-    assert.equal(await fresh.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await fresh.locator('html').getAttribute('lang'), 'ru');
+    assert.equal(await fresh.locator('[data-language-picker=login] select').inputValue(), 'ru');
     await fresh.close();
     assert.ok(
       await page.evaluate(
@@ -653,12 +654,13 @@ async function run(browser) {
     const allVersions = await versions.evaluateAll((rows) =>
       rows.map((el) => el.dataset.releaseVersion),
     );
-    assert.ok(allVersions.length >= 36);
-    assert.equal(allVersions[0], '0.20.0-rc.2');
+    assert.ok(allVersions.length >= 37);
+    assert.deepEqual(allVersions.slice(0, 3), ['0.20.0-rc.3', '0.20.0-rc.2', '0.20.0-rc.1']);
     assert.equal(allVersions.at(-1), '0.1.0');
     await by('.release-history details>summary').click();
     const logs = by('.release-history .release-changes');
-    const latest = by('.release-history [data-release-version="0.20.0-rc.2"]');
+    const latest = by('.release-history [data-release-version="0.20.0-rc.3"]');
+    const rc2 = by('.release-history [data-release-version="0.20.0-rc.2"]');
     const rc1 = by('.release-history [data-release-version="0.20.0-rc.1"]');
     const previous = by('.release-history [data-release-version="0.19.0-rc.1"]');
     const prior = by('.release-history [data-release-version="0.18.1-rc.2"]');
@@ -695,7 +697,11 @@ async function run(browser) {
         true,
       );
       assert.ok((await latest.innerText()).includes(current));
-      assert.match(await latest.innerText(), /SSH[\s\S]*F5/);
+      assert.match(
+        await latest.innerText(),
+        /SSH[\s\S]*Fail2ban[\s\S]*Traefik Dashboard[\s\S]*Docker/,
+      );
+      assert.match(await rc2.innerText(), /SSH[\s\S]*F5/);
       assert.ok((await rc1.innerText()).includes(current));
       assert.ok((await previous.innerText()).includes(current));
       assert.ok((await prior.innerText()).includes(start));
@@ -893,7 +899,7 @@ async function run(browser) {
     await by('dialog [data-action=sign-out]').first().click();
     await by('[data-form=login]').waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-session')), null);
-    assert.equal(await by('html').getAttribute('lang'), 'en');
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await saveCoverage(true);
     await page.reload();
     await entryLanguage('de');
@@ -904,11 +910,16 @@ async function run(browser) {
     await by('#scene.selectedArt').waitFor();
     await by('#head .quick-actions summary').waitFor();
     assert.equal(await by('.overview-toolbar + .hero + section .metric').count(), 4);
-    assert.equal(await by('html').getAttribute('lang'), 'ru');
+    assert.equal(await by('html').getAttribute('lang'), 'de');
+    await by('#side [data-action=account-language]').click();
+    await by('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(await by('dialog [data-action=retry-language]').isVisible(), false);
+    await page.keyboard.press('Escape');
     await saveCoverage(true);
     await page.reload();
     await by('#scene.selectedArt').waitFor();
     assert.equal(await by('[data-form=login]').count(), 0);
+    assert.equal(await by('html').getAttribute('lang'), 'de');
     console.log('ok  browser_f5_immediately_after_totp_login_keeps_dashboard');
     assert.equal(await by('html').getAttribute('data-theme'), 'light');
     await by('[data-action=choose-image]').click();
@@ -971,7 +982,7 @@ async function run(browser) {
       await by('.hero').waitFor();
       await by('[data-action=account]').click();
       await by('dialog [data-action=sign-out]').first().click();
-      await by('html[lang=en] [data-action=passkey-login]').waitFor();
+      await by('html[lang=ru] [data-action=passkey-login]').waitFor();
       await entryLanguage('ru');
       await cancelPrompt('get', '[data-action=passkey-login]');
       await by('[data-action=passkey-login]').click();

@@ -417,9 +417,8 @@ impl Settings {
 
 fn effective_values(raw: &str, name: &str) -> Vec<String> {
     raw.lines()
-        .filter_map(|s| s.split_once(' '))
-        .filter(|(k, _)| *k == name)
-        .flat_map(|(_, v)| v.split_ascii_whitespace())
+        .filter_map(|s| super::directive(s, name))
+        .flat_map(str::split_ascii_whitespace)
         .map(str::to_owned)
         .collect()
 }
@@ -470,14 +469,10 @@ pub(super) fn observed(raw: &str) -> Value {
 
 pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effective> {
     let field = |key: &str| -> Result<&str> {
-        let mut values = raw
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter(|(k, _)| *k == key);
+        let mut values = raw.lines().filter_map(|line| super::directive(line, key));
         let value = values
             .next()
             .ok_or(crate::language::Msg("server.ssh.incomplete"))?
-            .1
             .trim();
         ensure!(
             values.next().is_none(),

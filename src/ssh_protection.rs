@@ -22,9 +22,18 @@ use uuid::Uuid;
 
 #[path = "ssh_protection_fail2ban.rs"]
 mod jail;
+pub(crate) use jail::port_sync;
 #[path = "ssh_protection_alerts.rs"]
 mod watch;
 pub(crate) use watch::{alerts, inbox_watches, monitor};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LoginMethod {
+    Publickey,
+    Password,
+    KeyboardInteractive,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +46,8 @@ struct Event {
     invalid: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<LoginMethod>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -112,15 +123,27 @@ fn event(line: &[u8], names: bool, pending: &mut BTreeMap<Connection, i64>) -> O
     } else {
         return None;
     }
-    let login = if accepted {
-        Some(message.rsplit_once(" from ")?.0.split_once(" for ")?.1)
+    // Export only confirmed, known methods. Never expose a raw log
+    // fragment, a key fingerprint, or the source port as a server port.
+    let (login, method) = if let Some(record) = message.strip_prefix("Accepted ") {
+        let (kind, user) = record.rsplit_once(" from ")?.0.split_once(" for ")?;
+        let method = match kind {
+            "publickey" => Some(LoginMethod::Publickey),
+            "password" => Some(LoginMethod::Password),
+            "keyboard-interactive" | "keyboard-interactive/pam" => {
+                Some(LoginMethod::KeyboardInteractive)
+            }
+            _ => None,
+        };
+        (Some(user), method)
     } else {
-        None
+        (None, None)
     };
     Some(Event {
         at,
         ip,
         accepted,
+        method,
         invalid: closed.is_some(),
         root: login == Some("root"),
         login: login
@@ -200,11 +223,14 @@ async fn sample(data: &Value) -> Snapshot {
         journal(since, data["login_names"] == true).await.ok()
     };
     // Older hubs reject extra fields in the snapshot.
-    if data["failure_details"] != true
-        && let Some((events, _)) = &mut read
-    {
+    if let Some((events, _)) = &mut read {
         for event in events {
-            event.invalid = false;
+            if data["failure_details"] != true {
+                event.invalid = false;
+            }
+            if data["auth_method"] != true {
+                event.method = None;
+            }
         }
     }
     let partial = read.as_ref().is_some_and(|(_, partial)| *partial);
@@ -221,11 +247,11 @@ async fn sample(data: &Value) -> Snapshot {
     }
 }
 
-pub(crate) async fn executor(op: &str, data: &Value) -> Result<Value> {
+pub(crate) async fn executor(root: &std::path::Path, op: &str, data: &Value) -> Result<Value> {
     match op {
         "ssh-protection-sample" => Ok(json!(sample(data).await)),
         "ssh-protection" | "ssh-protection-plan" | "ssh-protection-apply" => {
-            jail::execute(op, data).await
+            jail::execute(root, op, data).await
         }
         _ => bail!(crate::language::Msg("server.ssh.protection")),
     }
@@ -370,6 +396,37 @@ mod tests {
             assert!(events.iter().all(|e| e.ip.to_string() == "192.0.2.5"));
             let rendered = serde_json::to_string(&events)?;
             assert!(!rendered.contains("bad") && !rendered.contains("MESSAGE"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_accepted_methods_cross_the_agent_boundary() -> Result<()> {
+        for (prefix, method) in [
+            ("Accepted publickey", Some(LoginMethod::Publickey)),
+            ("Accepted password", Some(LoginMethod::Password)),
+            (
+                "Accepted keyboard-interactive/pam",
+                Some(LoginMethod::KeyboardInteractive),
+            ),
+            ("Accepted custom-mechanism", None),
+            ("Failed password", None),
+        ] {
+            let raw = line(
+                12,
+                21,
+                format!("{prefix} for root from 192.0.2.1 port 41111 ssh2"),
+            );
+            let current = event(raw.as_bytes(), false, &mut BTreeMap::new()).unwrap();
+            assert_eq!(current.method, method);
+            assert_eq!(current.login, None);
+            let mut older = json!(current);
+            older.as_object_mut().unwrap().remove("method");
+            let compatible: Event = serde_json::from_value(older.clone())?;
+            assert_eq!(compatible.method, None);
+            assert_eq!(json!(compatible), older);
+            older["method"] = json!("unexpected method");
+            assert!(serde_json::from_value::<Event>(older).is_err());
         }
         Ok(())
     }

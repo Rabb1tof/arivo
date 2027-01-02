@@ -40,16 +40,16 @@ struct State {
 }
 
 impl State {
-    fn load(root: &Path, context: Context) -> Result<Self> {
+    async fn load(root: &Path, context: Context) -> Result<Self> {
         context.validate()?;
         let routes = routes::list(root)?;
         let grants = route_guard::load(root)?;
-        let dashboard = crate::dashboard::enabled(root)?;
+        let dashboard = !root.join("kept-apps").try_exists()? && crate::dashboard::enabled(root)?;
         let policy = local_policy::public();
         let network = local_policy::allowed(&policy, local_policy::Feature::Network);
         let external =
             network && local_policy::allowed(&policy, local_policy::Feature::RouteTargets);
-        let running = gateway::running(Engine::Traefik);
+        let running = traefik::running_verified().await?;
         let mut apps = Vec::new();
         let index = runtime::visit_active(root, |item| {
             let c = &item.config;
@@ -109,7 +109,7 @@ impl State {
         })
     }
 
-    async fn view(&self) -> Result<Value> {
+    async fn view(&self, dashboard_blocked: Option<Msg>) -> Result<Value> {
         use futures_util::{StreamExt, stream};
         // Check a few grants concurrently. A slow daemon or a dead target
         // does not prevent revocation from the editor.
@@ -183,20 +183,26 @@ impl State {
                 base["id"] = json!(editor.id);
                 base["owner"] = json!(owner);
                 base["enabled"] = json!(d.enabled);
+                let site = if d.kind == Kind::Dashboard
+                    && dashboard_blocked.is_none()
+                    && self.dashboard
+                    && self.context.node == "local"
+                    && self.context.domain == editor.panel
+                {
+                    crate::dashboard::Site::active(&self.routes, route)
+                } else {
+                    None
+                };
                 base["reachable"] = json!(
                     route.enabled
                         && self.running
                         && (editor.grant().is_none()
                             || grant.is_some_and(|g| g["reachable"] == true))
-                        && (d.kind != Kind::Dashboard
-                            || self.dashboard && self.context.domain == editor.panel)
+                        && (d.kind != Kind::Dashboard || site.is_some())
                 );
                 base["source"] = json!("custom");
                 base["destination"] = if d.kind == Kind::Dashboard {
-                    json!(format!(
-                        "https://{}/#traefik-dashboard/{}",
-                        editor.panel, editor.node
-                    ))
+                    json!(site.map(|s| s.destination()).unwrap_or_default())
                 } else if !d.redirect.is_empty() {
                     json!(d.redirect)
                 } else {
@@ -256,9 +262,13 @@ impl State {
                 "reachable":self.running,"address":"127.0.0.1","listen":port,"protocol":"tcp","tls":"none","destination":name,
                 "rule":{"kind":"http","host":"","path":"/","priority":0,"target":"","port":0,"landing":"","listen":port,"strip":false,"redirect":"","enabled":self.running}}));
         }
-        let result = json!({"revision":self.revision,"dashboard":self.dashboard,"running":self.running,
+        let mut result = json!({"revision":self.revision,"dashboard":self.dashboard,"running":self.running,
             "network_enabled":self.network,"external_enabled":self.external,"rules":rules,"apps":self.apps,
             "grants":grants,"listeners":listeners});
+        if let Some(reason) = dashboard_blocked {
+            result["dashboard_reason"] = json!(reason.english());
+            result["labels"]["dashboard_reason"] = json!(reason.presentation());
+        }
         ensure!(
             serde_json::to_vec(&result)?.len() < crate::broker::MAX_PACKET - 8192,
             Msg("server.ops.response_size")
@@ -272,6 +282,7 @@ struct Pending {
     grants: Grants,
     affected: BTreeSet<String>,
     restart: bool,
+    start: bool,
     summary: Text,
     target: Option<String>,
     rule: String,
@@ -339,6 +350,17 @@ fn port_free(root: &Path, draft: &Draft, old: Option<&Rule>) -> Result<()> {
 }
 
 impl Pending {
+    fn summary(&self, review: bool) -> Text {
+        if review && self.start {
+            Text {
+                key: "server.node_routes.start",
+                args: json!({"action":self.summary}),
+            }
+        } else {
+            self.summary.clone()
+        }
+    }
+
     async fn build(root: &Path, before: &State, change: Change, new_id: String) -> Result<Self> {
         let mut next = before.routes.clone();
         let mut grants = before.grants.clone();
@@ -375,12 +397,11 @@ impl Pending {
                         before.context.node == "local"
                             && (!spec.enabled
                                 || before.dashboard
-                                    && !before.context.domain.is_empty()
-                                    && before.routes.get(&before.context.domain).is_some_and(
-                                        |r| r.instance == "@panel"
-                                            && r.enabled
-                                            && r.redirect_to.is_none()
-                                    )),
+                                    && crate::dashboard::primary(
+                                        &before.routes,
+                                        &before.context.domain
+                                    )
+                                    .is_some()),
                         Msg("server.node_routes.alias")
                     );
                     panel = if spec.enabled {
@@ -506,10 +527,11 @@ impl Pending {
         };
         validate(&next)?;
         let restart = before.running && entrypoints(&next) != entrypoints(&before.routes);
-        if restart {
+        let start = !before.running && next != before.routes && gateway::active(&next);
+        if restart || start {
+            let sites = if start { &next } else { &before.routes };
             affected.extend(
-                before
-                    .routes
+                sites
                     .values()
                     .filter(|r| r.enabled && !r.external)
                     .map(|r| r.host.clone()),
@@ -524,6 +546,7 @@ impl Pending {
             grants,
             affected,
             restart,
+            start,
             summary,
             target,
             rule: rule_id,
@@ -543,35 +566,56 @@ impl Pending {
                 live::resolve(root, &mut current, &self.grants, live::Resolution::Confirm).await?;
                 ensure!(&current == selected, CHANGED);
             }
+            let restore = async |root: &Path| -> Result<()> {
+                if before.running {
+                    Box::pin(routes::apply(root, &before.routes)).await
+                } else if self.start {
+                    traefik::restore_start(root).await
+                } else {
+                    Ok(())
+                }
+            };
             let apply = async |root: &Path, table: &Table| -> Result<()> {
-                Box::pin(routes::apply(root, table)).await?;
-                if table == &self.routes {
-                    let verified = async {
-                        if let Some(route) = table.get(&self.rule).filter(|r| r.enabled)
-                            && let Some(r) = route.editor.as_deref().filter(|r| r.origin.is_some())
-                        {
-                            live::verify_origin(root, r).await?;
-                        }
-                        if self.restart {
-                            gateway::verify_panel(root, table).await?;
-                        }
-                        Ok::<(), anyhow::Error>(())
+                if table == &before.routes {
+                    if self.start {
+                        routes::restore_start_table(root, table, &self.routes)?;
                     }
-                    .await;
-                    if let Err(e) = verified {
-                        Box::pin(routes::apply(root, &before.routes))
-                            .await
-                            .map_err(|error| Msg("server.gateway.recovery_error").because(error))?;
-                        return Err(e);
+                    restore(root).await?;
+                    if self.start {
+                        routes::finish_restored_start(root)?;
                     }
+                    return Ok(());
+                }
+                Box::pin(gateway::apply_routes(
+                    root,
+                    Engine::Traefik,
+                    table,
+                    Some(before.running),
+                ))
+                .await?;
+                let verified = async {
+                    if let Some(route) = table.get(&self.rule).filter(|r| r.enabled)
+                        && let Some(r) = route.editor.as_deref().filter(|r| r.origin.is_some())
+                    {
+                        live::verify_origin(root, r).await?;
+                    }
+                    if self.restart || self.start {
+                        gateway::verify_panel(root, table).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(e) = verified {
+                    restore(root)
+                        .await
+                        .map_err(|error| Msg("server.gateway.recovery_error").because(error))?;
+                    if self.start {
+                        routes::finish_restored_start(root)?;
+                    }
+                    return Err(e);
                 }
                 Ok(())
             };
-            // If the process disappears between a provider change and
-            // routes.json, discovery must reapply the last durable table.
-            // It never replays the operator's request.
-            let refresh = root.join(routes::REFRESH);
-            crate::util::write_atomic(&refresh, b"1", 0o600)?;
             Box::pin(routes::commit_table(
                 root,
                 &before.routes,
@@ -580,7 +624,10 @@ impl Pending {
                 apply,
             ))
             .await?;
-            fs::remove_file(refresh).context(crate::broker::MissingMutationReply)?;
+            if before.running || self.start {
+                fs::remove_file(root.join(routes::REFRESH))
+                    .context(crate::broker::MissingMutationReply)?;
+            }
         }
         if self.grants != before.grants
             && let Err(error) = route_guard::publish(root, &self.grants).await
@@ -598,9 +645,29 @@ impl Pending {
 
 pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let context: Context = serde_json::from_value(data["context"].clone()).map_err(|_| INVALID)?;
-    let before = State::load(root, context)?;
+    let before = State::load(root, context).await?;
     if op == "traefik-routes" {
-        return before.view().await;
+        let blocked = if before.context.node == "local"
+            && before.running
+            && before.dashboard
+            && before
+                .routes
+                .values()
+                .any(|route| crate::dashboard::Site::active(&before.routes, route).is_some())
+        {
+            match routes::refresh_marker(root) {
+                Ok(Some(_)) => Some(crate::dashboard::REFRESHING),
+                Ok(None)
+                    if matches!(traefik::dashboard_pending(root, &before.routes), Ok(false)) =>
+                {
+                    None
+                }
+                _ => Some(traefik::DASHBOARD_REFRESH),
+            }
+        } else {
+            None
+        };
+        return before.view(blocked).await;
     }
     ensure!(
         matches!(op, "traefik-plan" | "traefik-apply") && before.network,
@@ -637,13 +704,16 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
         &pending.grants,
         &pending.affected,
         pending.restart,
+        pending.start,
     ))?);
     let plan = format!("{nonce}{hash}");
-    let mut result = json!({"summary":pending.summary.english(),"labels":{"summary":pending.summary},"revision":before.revision});
+    let summary = pending.summary(!apply);
+    let mut result = json!({"summary":summary.english(),"labels":{"summary":summary},"revision":before.revision});
     if let Some(address) = &pending.target {
         result["target_address"] = json!(address);
     }
     if !apply {
+        result["start"] = json!(pending.start);
         result["expires"] = json!(expires);
         result["plan"] = json!(plan);
         result["change"] = data["change"].clone();
@@ -657,7 +727,7 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
         CHANGED
     );
     Box::pin(pending.publish(root, &before)).await?;
-    let committed = State::load(root, before.context)?;
+    let committed = State::load(root, before.context).await?;
     ensure!(
         committed.routes == pending.routes && committed.grants == pending.grants,
         CHANGED
@@ -672,6 +742,118 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
 mod tests {
     use super::*;
     use crate::node_routes::tests::example;
+
+    #[tokio::test]
+    async fn dashboard_view_requires_the_current_local_primary_and_canonical_rule_id() -> Result<()>
+    {
+        let panel = "panel.example.org";
+        let mut origin = example(Kind::Http, panel, "/", 8731, 0);
+        origin.instance = "@panel".into();
+        origin.target = "127.0.0.1:8731".into();
+        origin.editor = None;
+        let dashboard = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+        let id = dashboard.editor.as_ref().unwrap().id.clone();
+        let mut snapshot = State {
+            context: Context {
+                node: "local".into(),
+                domain: panel.into(),
+                owner: true,
+            },
+            routes: Table::from([
+                (panel.into(), origin),
+                (dashboard.instance.clone(), dashboard),
+            ]),
+            grants: Grants::new(),
+            apps: vec![],
+            dashboard: true,
+            network: true,
+            external: false,
+            running: true,
+            revision: String::new(),
+        };
+        let view = async |state: &State| -> Result<Value> {
+            Ok(state.view(None).await?["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+                .clone())
+        };
+        let active = view(&snapshot).await?;
+        let interrupted = snapshot.view(Some(traefik::DASHBOARD_REFRESH)).await?;
+        assert_eq!(
+            interrupted["labels"]["dashboard_reason"]["key"],
+            "server.dashboard.refresh"
+        );
+        assert!(
+            interrupted["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id
+                    && row["reachable"] == false
+                    && row["destination"] == "")
+        );
+        assert_eq!(
+            active["destination"],
+            format!("https://{panel}/#traefik-dashboard/local/{id}")
+        );
+        assert_eq!(active["reachable"], true);
+        let home = tempfile::tempdir()?;
+        for running in [true, false] {
+            snapshot.running = running;
+            let plan = Pending::build(
+                home.path(),
+                &snapshot,
+                Change::Delete { id: id.clone() },
+                String::new(),
+            )
+            .await?;
+            assert_eq!(plan.start, !running);
+            assert!(!plan.restart);
+            assert_eq!(plan.affected.contains(panel), !running);
+            assert_eq!(
+                plan.summary(true).english().contains("starts Traefik"),
+                !running
+            );
+            assert!(plan.summary(true).english().contains("dash.example.org"));
+            assert_eq!(plan.summary(false).key, "server.node_routes.delete");
+            let mut rule = existing(&snapshot.routes, &id, true)?.spec.clone();
+            rule.enabled = false;
+            let disabled = Pending::build(
+                home.path(),
+                &snapshot,
+                Change::Save {
+                    id: id.clone(),
+                    rule,
+                },
+                String::new(),
+            )
+            .await?;
+            assert_eq!(disabled.start, !running);
+            assert_eq!(disabled.affected, plan.affected);
+        }
+        let primary = snapshot.routes.remove(panel).unwrap();
+        let last = Pending::build(
+            home.path(),
+            &snapshot,
+            Change::Delete { id: id.clone() },
+            String::new(),
+        )
+        .await?;
+        assert!(!last.start && !last.restart && last.routes.is_empty());
+        snapshot.routes.insert(panel.into(), primary);
+        snapshot.running = true;
+        snapshot.context.domain = "new.example.org".into();
+        assert_eq!(view(&snapshot).await?["destination"], "");
+        snapshot.context.domain = panel.into();
+        snapshot.routes.get_mut(panel).unwrap().external = true;
+        let external = view(&snapshot).await?;
+        assert_eq!(external["destination"], "");
+        assert_eq!(external["reachable"], false);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stopped_compose_paths_from_019_are_reserved_before_and_during_discovery() -> Result<()>

@@ -5,6 +5,12 @@
     },
     "context": "Original image tag recorded when retaining a template's data volumes."
   },
+  "server.node_routes.start": {
+    "args": {
+      "action": "message"
+    },
+    "context": "Traefik review only. Publishing a change will start the stopped proxy and make every enabled local route available."
+  },
   "server.node_routes.save": {
     "args": {
       "target": "text"
@@ -4979,6 +4985,21 @@
       "delay": "integer"
     }
   },
+  "server.delivery.not_queued": {
+    "args": {
+      "server": "text",
+      "channels": "text"
+    },
+    "context": "Local audit entry when one or more channels could not queue a one-off notification. The underlying action is unaffected."
+  },
+  "server.delivery.preferences": {
+    "args": {
+      "channel": "text",
+      "language": "text",
+      "timezone": "message"
+    },
+    "context": "Audit of destination preferences only. Show neither the address nor credentials."
+  },
   "server.delivery.audit": {
     "args": {
       "channel": "text",
@@ -6797,6 +6818,17 @@
     },
     "context": "Short Moscow date and 24-hour time. Day and month use two digits."
   },
+  "server.report.zoned": {
+    "args": {
+      "year": "text",
+      "month": "text",
+      "day": "text",
+      "clock": "text",
+      "zone": "text",
+      "offset": "text"
+    },
+    "context": "Local timestamp at the event instant. Preserve the IANA zone and corresponding signed UTC offset."
+  },
   "server.report.stale": {
     "args": {
       "time": "message"
@@ -7041,6 +7073,114 @@
       "value": "text"
     },
     "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.server": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.detected": {
+    "args": {
+      "value": "text"
+    },
+    "context": "First detection by this panel. Keep two spaces before the date with its time zone."
+  },
+  "delivery.when": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.ssh_source": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.ssh_new": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.ssh_method": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.ssh_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Number of failed SSH sign-ins in a ten-minute window."
+  },
+  "delivery.ssh_invalid": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Subset of failed SSH sign-ins ending before authentication with an unknown user."
+  },
+  "delivery.zone": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.target": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.project": {
+    "args": {
+      "server": "text"
+    },
+    "context": "A project event, which may be an edit without a deployment."
+  },
+  "delivery.load_window": {
+    "args": {
+      "minutes": "integer"
+    },
+    "context": "Configured sustained-load window in minutes. This is not a measured incident duration."
+  },
+  "delivery.instance": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.rule": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification detail. Keep the two spaces before the supplied value."
+  },
+  "delivery.channel": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Name of the integration that received the test. Keep two spaces before the supplied value."
+  },
+  "delivery.unreachable": {
+    "args": {
+      "site": "text"
+    },
+    "context": "The approved site did not respond from the observer."
+  },
+  "delivery.restored": {
+    "args": {
+      "site": "text"
+    },
+    "context": "The approved site is reachable again."
+  },
+  "delivery.downtime": {
+    "args": {
+      "seconds": "integer"
+    },
+    "context": "Measured downtime without a gap."
   },
   "delivery.original": {
     "args": {
@@ -7939,6 +8079,12 @@
       "affected": "integer"
     },
     "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_socket.override": {
+    "args": {
+      "source": "text"
+    },
+    "context": "SSH socket port plan. Keep the systemd override file path."
   },
   "server.ssh_policy.port_source": {
     "args": {

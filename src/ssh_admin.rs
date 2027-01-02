@@ -104,7 +104,7 @@ pub(crate) fn present(action: &str, data: &mut Value) {
         return;
     }
     present_row(data);
-    for nested in ["ssh_ports", "pending", "last", "mfa_setup"] {
+    for nested in ["ssh_ports", "port_sync", "pending", "last", "mfa_setup"] {
         if let Some(item) = data.get_mut(nested) {
             present_row(item);
         }
@@ -137,6 +137,17 @@ pub fn is_extended(op: &str) -> bool {
     op.starts_with("ssh-") && !matches!(op, "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-apply")
 }
 
+// Changing Fail2ban's destination is an explicit choice on either plan.
+// The executor also binds this choice to the prepared trial and checks
+// the saved setting again at confirmation, independent of the browser.
+pub(crate) fn port_sync(op: &str, data: &Value) -> bool {
+    match op {
+        "ssh-config-plan" | "ssh-config-apply" => data["sync_protection"] == true,
+        "ssh-protection-plan" | "ssh-protection-apply" => data["action"] == "sync-port",
+        _ => false,
+    }
+}
+
 pub fn requires_tls(op: &str) -> bool {
     is_extended(op)
         && !matches!(
@@ -156,6 +167,7 @@ pub(crate) fn policy_write(op: &str) -> bool {
         "ssh-config-apply"
             | "ssh-config-confirm"
             | "ssh-config-revert"
+            | "ssh-protection-apply"
             | "ssh-mfa-apply"
             | "ssh-mfa-confirm"
             | "ssh-mfa-revert"
@@ -287,6 +299,8 @@ mod tests {
             "ssh-mfa-apply",
             "ssh-terminal-open",
             "ssh-terminal-io",
+            "ssh-config-plan",
+            "ssh-protection-plan",
             "ssh-protection-apply",
         ] {
             assert!(is_extended(op) && requires_tls(op));

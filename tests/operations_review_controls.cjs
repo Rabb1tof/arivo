@@ -387,7 +387,7 @@ module.exports = async function operationsReview(browser) {
       await page.waitForFunction((b) => !b.hasAttribute('data-pending'), button);
       assert.equal(await by('#toast').textContent(), previousNotice);
       assert.equal(await by('dialog[open]').count(), 0);
-      assert.equal(await by('html').getAttribute('lang'), 'en');
+      assert.equal(await by('html').getAttribute('lang'), 'ru');
       // Resume the authenticated fixture after the simulated session end.
       await hits(true);
       await page.reload();

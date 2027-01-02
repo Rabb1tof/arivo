@@ -56,6 +56,21 @@
 .message-choice {
   gap: 8px;
 }
+.message-choice select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.message-sample {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.message-sample [data-message-details] {
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+}
 .message-example {
   overflow-wrap: anywhere;
   border-inline-start: 2px solid var(--line);

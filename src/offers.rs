@@ -606,6 +606,8 @@ mod tests {
         let deliveries = notify.call(&node, "deliveries", json!({})).await?;
         let letters = deliveries.as_array().unwrap();
         assert_eq!(letters.len(), 3);
+        let detection = db.events(Some("update".into()), 1).await?.remove(0);
+        let at = crate::util::utc_stamp(detection["ts"].as_i64().unwrap());
         for (tag, title, revision, important) in [
             (
                 "en",
@@ -636,6 +638,15 @@ mod tests {
                 );
                 let sent = letters.iter().find(|row| row["language"] == tag).unwrap();
                 assert!(field(sent, "message").contains(revision));
+                let stamp = match tag {
+                    "de" => "Erkannt",
+                    "ru" => "Обнаружено",
+                    _ => "Detected",
+                };
+                assert_eq!(
+                    field(sent, "message").lines().nth(1).unwrap(),
+                    format!("{stamp}  {}", at.render(lang))
+                );
             })
             .await;
         }
@@ -803,10 +814,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_source_times_do_not_get_one_detection_timestamp() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+            "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+        )
+        .await?;
+        let mut inv = Inventory {
+            node: "local".into(),
+            checked: now() - 60,
+            rows: vec![
+                application("alpha"),
+                Component::new("package", "tool", "1.0", "APT"),
+            ],
+            ..Default::default()
+        };
+        inv.rows[0].checked = Some(inv.checked - 3600);
+        inv.rows[0].candidate("7.4.1");
+        inv.rows[1].candidate("2.0");
+        notifications(&db, &notify, &inv, "Test box").await?;
+        inv.rows[0].checked = Some(inv.checked);
+        inv.rows[0].candidate("7.4.2");
+        inv.rows[1].candidate("2.1");
+        notifications(&db, &notify, &inv, "Test box").await?;
+        let events = db.events(Some("update".into()), 10).await?;
+        assert_eq!(events.len(), 2);
+        let rows = db
+            .run(|db| {
+                let mut query = db.prepare("SELECT message FROM deliveries ORDER BY id")?;
+                Ok(query
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("7.4.1") && rows[0].contains("2.0"));
+        assert_eq!(rows[0], events[1]["message"]);
+        assert!(!rows[0].contains("Detected"));
+        let time = crate::util::utc_stamp(events[0]["ts"].as_i64().unwrap()).english();
+        assert_eq!(
+            rows[1],
+            field(&events[0], "message").replacen('\n', &format!("\nDetected  {time}\n"), 1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pending_updates_survive_a_sibling_appearing_or_disappearing_and_restart() -> Result<()>
     {
         let notify = crate::notify::Notifications::default();
-        for scenario in ["withdraw", "add", "temporarily-stale"] {
+        for scenario in ["withdraw", "add", "temporarily-stale", "fresh-only"] {
             let tmp = tempfile::tempdir()?;
             let path = tmp.path().join("updates.db");
             let db = Store::open(&path)?;
@@ -837,11 +897,38 @@ mod tests {
                 inv.rows.pop();
             } else {
                 inv.rows[1].candidate("8.3.2");
-                if scenario == "temporarily-stale" {
+                if matches!(scenario, "temporarily-stale" | "fresh-only") {
                     inv.rows[0].status = "error".into();
                 }
             }
+            if scenario == "fresh-only" {
+                db.run(|db| {
+                    db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                    Ok(())
+                })
+                .await?;
+            }
             notifications(&db, &notify, &inv, "Test box").await?;
+            if scenario == "fresh-only" {
+                let pending: super::super::Seen =
+                    db.load("available-versions:local").await?.unwrap();
+                let waiting = &pending.pending["webhook"].offers;
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(pending.versions[waiting.first().unwrap()], "7.4.1");
+                db.run(|db| {
+                    let mut query = db
+                        .prepare("SELECT message FROM deliveries WHERE instr(message,'8.3.2')>0")?;
+                    let rows = query
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0], rows[1]);
+                    assert!(!rows[0].contains("7.4.1"));
+                    assert!(rows[0].contains("Detected  "));
+                    Ok(())
+                })
+                .await?;
+            }
             drop(db);
             let db = Store::open(&path)?;
             db.run(|db| {
@@ -869,6 +956,12 @@ mod tests {
                         rusqlite::params![channel,version],|row|row.get::<_,i64>(0));
                     assert_eq!(count("7.4.1")?,1,"{scenario} {channel}");
                     assert_eq!(count("8.3.2")?,i64::from(channel=="mail" || scenario!="withdraw"),"{scenario} {channel}");
+                    let expected = match (channel, scenario) {
+                        ("mail", "withdraw") | ("webhook", "fresh-only") => 1,
+                        ("mail", _) => 2,
+                        _ => 0,
+                    };
+                    assert_eq!(count("Detected  ")?,expected,"{scenario} {channel}");
                 }
                 Ok(())
             }).await?;

@@ -3,14 +3,212 @@ const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 const { captureScreen } = require('./ui_runner.cjs');
+
+async function entrySaveFailure(browser, blocked) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(7500);
+  const api = await fixture(page);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const saved = [];
+  const by = (s) => page.locator(s);
+  try {
+    if (blocked) {
+      await page.addInitScript(() => {
+        for (const key of ['localStorage', 'sessionStorage'])
+          Object.defineProperty(window, key, {
+            get() {
+              throw new DOMException('Unavailable', 'SecurityError');
+            },
+          });
+      });
+    } else {
+      await page.addInitScript(() => {
+        if (!localStorage.getItem('arivo-language')) {
+          localStorage.setItem('arivo-language', '../unknown');
+          sessionStorage.setItem('arivo-entry-language', 'unknown');
+        }
+      });
+    }
+    let profile = 'ru';
+    await page.route(origin + '/api/v1/auth/status', (r) =>
+      r.fulfill({
+        json: { registered: true, handoff: true, session: { owner: 'qa', language: profile } },
+      }),
+    );
+    await page.route(origin + '/api/v1/auth/language', (r) => {
+      const body = r.request().postDataJSON();
+      saved.push(body);
+      if (saved.length === 1) return r.fulfill({ status: 400, json: { error: 'Unavailable' } });
+      profile = body.language;
+      return r.fulfill({ json: body });
+    });
+    await page.goto(origin + '/');
+    await by('html[lang=en] [data-language-picker=login] select').selectOption('de');
+    await by('html[lang=de] [data-language-picker=login] select:enabled').waitFor();
+    assert.deepEqual(saved, []);
+    if (!blocked) {
+      await page.reload();
+      await by('html[lang=de] [data-language-picker=login] select').waitFor();
+    }
+    await by('[data-form=handoff] [name=code]').fill('sample');
+    await by('[data-form=handoff] [type=submit]').click();
+    await by('html[lang=de] .hero').waitFor();
+    await by('#side [data-action=account-language]').click();
+    await by('dialog [data-action=retry-language]').waitFor();
+    assert.match(await by('dialog [role=status]').innerText(), /Sie sind angemeldet/);
+    assert.deepEqual(saved, [{ language: 'de' }]);
+    assert.equal(profile, 'ru');
+    await by('dialog [data-action=retry-language]').press('Enter');
+    await by('dialog [data-action=retry-language]').waitFor({ state: 'hidden' });
+    await by('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(profile, 'de');
+    assert.deepEqual(saved, [{ language: 'de' }, { language: 'de' }]);
+    await page.keyboard.press('Escape');
+    if (!blocked) {
+      await page.reload();
+      await by('html[lang=de] .hero').waitFor();
+      assert.equal(saved.length, 2);
+      assert.equal(await page.evaluate(() => localStorage.getItem('arivo-language')), 'de');
+    }
+    api.check();
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
+async function newerSelectionWins(browser) {
+  const context = await browser.newContext();
+  const [panel, login] = await Promise.all([context.newPage(), context.newPage()]);
+  const [panelApi, loginApi] = await Promise.all([fixture(panel), fixture(login)]);
+  context.setDefaultTimeout(7500);
+  const waitSave = Promise.withResolvers();
+  const loadCatalog = Promise.withResolvers();
+  let profile = 'ru';
+  const changes = [];
+  const savePath = origin + '/api/v1/auth/language';
+  try {
+    await panel.route(origin + '/api/v1/auth/status', (r) =>
+      r.fulfill({
+        json: { registered: true, handoff: true, session: { owner: 'qa', language: profile } },
+      }),
+    );
+    await panel.route(savePath, async (r) => {
+      const body = r.request().postDataJSON();
+      changes.push(body.language);
+      await waitSave.promise;
+      profile = body.language;
+      await r.fulfill({ json: body });
+    });
+    const catalog = /\/i18n\/[0-9a-f]+\/locales\/de\/panel\.json$/;
+    await panel.route(catalog, async (r) => {
+      await loadCatalog.promise;
+      await r.fallback();
+    });
+    await panel.goto(origin + '/');
+    await panel.locator('[data-form=handoff] [name=code]').fill('sample');
+    await Promise.all([
+      panel.waitForRequest(catalog),
+      panel.locator('[data-language-picker=login] select').selectOption('de'),
+    ]);
+    const loading = panel.waitForRequest(savePath);
+    await panel.locator('[data-form=handoff] [type=submit]').click();
+    await panel.locator('[data-form=handoff]').waitFor({ state: 'detached' });
+    loadCatalog.resolve();
+    await loading;
+    // A delayed preference write must not block opening the panel.
+    await panel.locator('html[lang=de] .hero').waitFor();
+    await login.goto(origin + '/');
+    await login.locator('html[lang=de] [data-language-picker=login] select').selectOption('en');
+    await panel.locator('html[lang=en] .hero').waitFor();
+    await panel.locator('#side [data-action=account-language]').click();
+    waitSave.resolve();
+    await panel.locator('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(profile, 'de');
+    assert.equal(await panel.locator('html').getAttribute('lang'), 'en');
+    await panel.reload();
+    await panel.locator('html[lang=en] .hero').waitFor();
+    const fresh = await context.newPage();
+    const freshApi = await fixture(fresh);
+    await fresh.goto(origin + '/');
+    await fresh.locator('html[lang=en] [data-language-picker=login] select').waitFor();
+    assert.equal(await fresh.evaluate(() => localStorage.getItem('arivo-language')), 'en');
+    assert.equal(await fresh.evaluate(() => sessionStorage.getItem('arivo-entry-language')), null);
+    // Retrying a failed catalog load from a sibling tab must not become
+    // a preference write for the authenticated viewer.
+    const russian = /\/i18n\/[0-9a-f]+\/locales\/ru\/panel\.json$/;
+    await panel.route(russian, (r) => r.fulfill({ status: 503 }), { times: 1 });
+    await Promise.all([
+      panel.waitForResponse(russian),
+      login.locator('[data-language-picker=login] select').selectOption('ru'),
+    ]);
+    await panel.locator('#side [data-action=account-language]').click();
+    await panel.locator('dialog [data-action=retry-language]').click();
+    await panel.locator('html[lang=ru] dialog [aria-pressed=true][data-id=ru]').waitFor();
+    assert.equal(profile, 'de');
+    assert.deepEqual(changes, ['de']);
+    // A profile write parked in transit can still commit after the sibling
+    // switched back to the old profile language. The visible option must
+    // remain explicitly savable, even though its label is already active.
+    const late = Promise.withResolvers();
+    await panel.route(
+      savePath,
+      async (r) => {
+        await late.promise;
+        await r.fallback();
+      },
+      { times: 1 },
+    );
+    const choice = (tag) =>
+      panel.locator('dialog [data-action=choose-language][data-id=' + tag + ']');
+    try {
+      await Promise.all([panel.waitForRequest(savePath), choice('en').click()]);
+      await login.locator('[data-language-picker=login] select').selectOption('de');
+      await panel.locator('html[lang=de] dialog [aria-pressed=true][data-id=de]').waitFor();
+    } finally {
+      late.resolve();
+    }
+    await panel.locator('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(profile, 'en');
+    assert.deepEqual(changes, ['de', 'en']);
+    assert.equal(await panel.locator('html').getAttribute('lang'), 'de');
+    await Promise.all([panel.waitForRequest(savePath), choice('de').click()]);
+    await panel.locator('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(profile, 'de');
+    assert.deepEqual(changes, ['de', 'en', 'de']);
+    assert.deepEqual(loginApi.commands('auth/language'), []);
+    assert.deepEqual(freshApi.commands('auth/language'), []);
+    for (const api of [panelApi, loginApi, freshApi]) api.check();
+  } finally {
+    waitSave.resolve();
+    loadCatalog.resolve();
+    await context.close();
+  }
+}
+
 module.exports = async function profileLanguages(browser) {
-  const page = await browser.newPage({
+  await entrySaveFailure(browser, false);
+  await entrySaveFailure(browser, true);
+  await newerSelectionWins(browser);
+  const context = await browser.newContext({
     locale: 'de-DE',
     viewport: { width: 1440, height: 910 },
     hasTouch: true,
   });
+  const page = await context.newPage();
   page.setDefaultTimeout(7500);
   const api = await fixture(page);
+  const peer = await context.newPage();
+  peer.setDefaultTimeout(7500);
+  const peerApi = await fixture(peer);
+  const peerEntry = peer.locator('[data-language-picker=login] select');
+  const peerLanguage = async (tag) => {
+    await peer
+      .locator('html[lang=' + tag + '] [data-language-picker=login] select:enabled')
+      .waitFor();
+    assert.equal(await peerEntry.inputValue(), tag);
+  };
   const done = await startCoverage(page, 'profile-languages');
   const by = (selector) => page.locator(selector);
   const action = (id) => by('[data-action="' + id + '"]:visible').first();
@@ -50,7 +248,7 @@ module.exports = async function profileLanguages(browser) {
   page.on('pageerror', (e) => error.push(e.message));
   const calls = [];
   let account = null;
-  let next = { owner: 'owner', language: 'ru' };
+  let next = { owner: 'owner', language: 'de' };
   let fail = false;
   let delay;
   const reply = (op, fn) =>
@@ -156,11 +354,11 @@ module.exports = async function profileLanguages(browser) {
     }
     await done(true);
     await page.reload();
-    await waitEntry('en');
-    assert.equal(await entry.getAttribute('aria-label'), 'Language');
+    await waitEntry('de');
+    assert.equal(await entry.getAttribute('aria-label'), 'Sprache');
     assert.equal(
-      await anonymous.locator('option[value=de]').evaluate((el) => el.selected || el.disabled),
-      false,
+      await anonymous.locator('option[value=de]').evaluate((el) => el.selected && !el.disabled),
+      true,
     );
     assert.equal(await anonymous.locator('[data-action=choose-language]').count(), 0);
     assert.deepEqual((await anonymous.locator('[lang]').allTextContents()).slice(0, 3), [
@@ -189,12 +387,20 @@ module.exports = async function profileLanguages(browser) {
       );
       await captureScreen(page, 'language-login-' + w + '-' + tag);
     }
-    await selectEntry('de');
+    await page.reload();
+    await waitEntry('ru');
     assert.equal(calls.length, 0);
+    await peer.goto(origin + '/');
+    await peerLanguage('ru');
+    const peerDraft = peer.locator('[data-form=handoff] [name=code]');
+    await peerDraft.fill('other-tab-draft');
     await page.setViewportSize({ width: 1440, height: 900 });
     await signIn();
     await by('.hero').waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'ru');
+    assert.deepEqual(calls, [{ language: 'ru' }]);
+    assert.equal(account.language, 'ru');
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-entry-language')), null);
     assert.equal(await by('[data-language-picker]').count(), 0);
     assert.equal(await by('[data-action=account-language]').count(), 1);
     const rail = by('#side [data-action=rail]');
@@ -240,12 +446,27 @@ module.exports = async function profileLanguages(browser) {
     await option('de').click();
     await action('retry-language').waitFor();
     assert.equal(account.language, 'ru');
+    await peerLanguage('ru');
     assert.equal(await by('html').getAttribute('lang'), 'ru');
     assert.match(await by('.language-status:visible').innerText(), /сохранение/);
     fail = false;
     await action('retry-language').click();
     await wait('de');
     assert.equal(account.language, 'de');
+    await peerLanguage('de');
+    assert.equal(await peerDraft.inputValue(), 'other-tab-draft');
+    assert.equal(await peer.evaluate(() => sessionStorage.getItem('arivo-session')), null);
+    await peerEntry.selectOption('ru');
+    await peerLanguage('ru');
+    await wait('ru');
+    assert.equal(account.language, 'de');
+    assert.deepEqual(await by('#deploy-form').evaluate((f) => Array.from(new FormData(f))), before);
+    await peerEntry.selectOption('de');
+    await peerLanguage('de');
+    await wait('de');
+    assert.equal(await peer.evaluate(() => sessionStorage.getItem('arivo-entry-language')), 'de');
+    assert.equal(await peerDraft.inputValue(), 'other-tab-draft');
+    assert.deepEqual(peerApi.commands('auth/language'), []);
     assert.equal(await display.locator('[lang=de]').innerText(), 'Deutsch');
     assert.match(await display.getAttribute('aria-label'), / · Deutsch$/);
     assert.match(await page.title(), /^Neues Projekt · panel-fixture · Arivo$/);
@@ -254,7 +475,7 @@ module.exports = async function profileLanguages(browser) {
     assert.equal(await projects.locator('.navCaption').innerText(), 'Projekte');
     assert.equal(await projects.getAttribute('aria-label'), 'Projekte');
     assert.equal(await projects.getAttribute('data-rail'), 'Projekte');
-    assert.deepEqual(calls, [{ language: 'de' }, { language: 'de' }]);
+    assert.deepEqual(calls, [{ language: 'ru' }, { language: 'de' }, { language: 'de' }]);
     await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 320, height: 680 });
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
@@ -287,11 +508,18 @@ module.exports = async function profileLanguages(browser) {
     );
     await finishEnglish();
     await by('html[lang=en] dialog[open]').waitFor();
+    await peerLanguage('en');
+    assert.equal(await peer.evaluate(() => sessionStorage.getItem('arivo-entry-language')), null);
+    await peer.reload();
+    await peerLanguage('en');
+    assert.equal(await peer.evaluate(() => localStorage.getItem('arivo-language')), 'en');
+    peerApi.check();
+    await peer.close();
     assert(await confirmHandle.evaluate((b) => b.isConnected));
     assert.equal(await confirm.innerText(), 'End all sessions');
     assert.match(await by('dialog[open]').innerText(), /all members/);
     assert.equal(await by('dialog [data-action=close]').last().innerText(), 'Cancel');
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
     await page.keyboard.press('Escape');
     assert.equal(await draft.inputValue(), 'application-draft');
     const finishRussian = await delayedChange('ru');
@@ -311,7 +539,7 @@ module.exports = async function profileLanguages(browser) {
     await option('ru').tap();
     await wait('ru');
     assert.equal(account.language, 'ru');
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     assert.equal(api.commands('deploy').length, 0);
     await done(true);
     await page.reload();
@@ -327,7 +555,7 @@ module.exports = async function profileLanguages(browser) {
     await page.reload();
     await action('retry-auth').waitFor();
     await selectEntry('de');
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     assert.equal(account.language, 'ru');
     await action('retry-auth').click();
     await wait('ru');
@@ -426,7 +654,7 @@ module.exports = async function profileLanguages(browser) {
       'ok  profile isolation, language retry, late save after logout, no servers, draft and confirmation preserved',
     );
   } finally {
-    await page.close();
+    await context.close();
   }
 };
 if (require.main === module) require('./ui_runner.cjs').main('profile_languages');

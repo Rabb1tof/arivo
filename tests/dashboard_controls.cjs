@@ -28,6 +28,8 @@ module.exports = async function dashboardControls(browser) {
   const firstReply = new Promise((resolve) => (releaseFirst = resolve));
   let waitForReceipt = false;
   const enabled = { local: false, edge: true };
+  let busy = true,
+    refusedPath;
   const resources = {
     routers: { total: 1, warnings: 0, errors: 0 },
     middlewares: { total: 1, warnings: 0, errors: 0 },
@@ -176,6 +178,11 @@ module.exports = async function dashboardControls(browser) {
         reads.push([node, data]);
         if (!allowed || !enabled[node])
           return r.fulfill({ status: 403, json: { error: 'No proxy read access' } });
+        if (busy && data.resource === 'api') {
+          busy = false;
+          refusedPath = data.path;
+          return r.fulfill({ status: 429, json: { error: 'Temporarily busy' } });
+        }
         if (data.resource === 'script')
           return r.fulfill({ json: { script: module.toString('base64') } });
         if (data.resource === 'status') return r.fulfill({ json: { dashboard: true } });
@@ -232,7 +239,14 @@ module.exports = async function dashboardControls(browser) {
     assert.equal(reads.length, 0);
     await by('[data-form=login] [type=submit]').press('Enter');
     await by(frame).waitFor();
-    assert.equal(new URL(page.url()).hash, '#traefik-dashboard/edge');
+    assert.equal(page.url(), origin + '/traefik.html#edge');
+    assert.equal(await by('#side,#head,.card').count(), 0);
+    assert.equal(
+      await by(frame).evaluate(
+        (el) => el.clientHeight === innerHeight && el.clientWidth === innerWidth,
+      ),
+      true,
+    );
     assert.equal(await by(frame).getAttribute('sandbox'), 'allow-scripts');
     assert.equal(await by(frame).getAttribute('title'), 'Traefik Dashboard');
     const child = page.frameLocator(frame);
@@ -260,6 +274,8 @@ module.exports = async function dashboardControls(browser) {
       await child.getByText(/8174/).first().waitFor();
     }
     assert(reads.length >= 4 && reads.every(([node]) => node === 'edge'));
+    assert(!busy);
+    assert(reads.filter(([, body]) => body.path === refusedPath).length >= 2);
     assert(!JSON.stringify(reads).includes(token));
     assert.equal(
       await child.locator('body').evaluate(() => {
@@ -281,6 +297,9 @@ module.exports = async function dashboardControls(browser) {
     await page.clock.fastForward(11000);
     await by(frame).waitFor({ state: 'detached' });
     await by('#dashboard-host [data-action=retry]').waitFor();
+    // Collect the standalone document before the panel replaces it.
+    // Chromium can discard the detached page's V8 script counters.
+    await coverage(true);
     allowed = true;
     await page.setViewportSize({ width: 1200, height: 840 });
     await page.goto(origin + '/#proxy');
@@ -292,7 +311,7 @@ module.exports = async function dashboardControls(browser) {
     await by('[data-action=dashboard-copy]').press('Enter');
     assert.equal(
       await by('html').getAttribute('data-dashboard-link'),
-      origin + '/#traefik-dashboard/edge',
+      origin + '/traefik.html#edge',
     );
     assert.equal(await by('[data-action=node-route-alias]').count(), 0);
     await by('[data-node-routes]')
@@ -376,6 +395,43 @@ module.exports = async function dashboardControls(browser) {
     await by(confirm).press('Enter');
     await by(toggle + '[aria-checked=true]:enabled').waitFor();
     assert.equal(writes.length, 4);
+    // Both an explicit recheck and a dismissed confirmation must retain the
+    // server's explanation without replaying the toggle or losing the tab.
+    await page.evaluate(([key, data]) => sessionStorage.setItem(key, data), [storage, raw]);
+    await page.route(
+      root + 'nodes/edge/traefik-result',
+      (r) =>
+        r.fulfill({
+          json: { state: 'failed', error: 'Prior operation rejected' },
+        }),
+      { times: 1 },
+    );
+    await page.reload();
+    await by('[data-action=dashboard-status]').click();
+    await by('#toast').filter({ hasText: 'Prior operation rejected' }).waitFor();
+    assert.equal(await page.evaluate((k) => sessionStorage.getItem(k), storage), null);
+    let answer;
+    const refused = new Promise((resolve) => {
+      answer = resolve;
+    });
+    await page.route(
+      root + 'nodes/edge/traefik-dashboard-set',
+      async (r) => {
+        await refused;
+        return r.fulfill({ status: 400, json: { error: 'Current operation rejected' } });
+      },
+      { times: 1 },
+    );
+    const sent = page.waitForRequest(root + 'nodes/edge/traefik-dashboard-set');
+    await by(toggle + ':enabled').press('Enter');
+    await by(confirm).press('Enter');
+    await sent;
+    await page.keyboard.press('Escape');
+    await by('[data-dashboard-pending]').waitFor();
+    answer();
+    await by('#toast').filter({ hasText: 'Current operation rejected' }).waitFor();
+    assert.equal(writes.length, 4);
+    await by(toggle + '[aria-checked=true]:enabled').waitFor();
     network = false;
     await page.reload();
     await by(toggle + '[disabled]').waitFor();
@@ -384,6 +440,8 @@ module.exports = async function dashboardControls(browser) {
     await by(open).press('Enter');
     await by(frame).waitFor();
     await page.evaluate(([storage, raw]) => sessionStorage.setItem(storage, raw), [storage, raw]);
+    assert.equal(await by('#side').count(), 0);
+    await page.goto(origin + '/#proxy');
     await by('#side [data-action=account]').click();
     await by('dialog [data-action=sign-out]').first().click();
     await by('[data-form=login]').waitFor();
@@ -392,10 +450,38 @@ module.exports = async function dashboardControls(browser) {
     viewer = true;
     await page.goto(origin + '/#traefik-dashboard/local');
     await page.goto(origin + '/#traefik-dashboard/edge');
+    // Saving a choice made on the login screen can outlive sign-in.
+    // Keep a failed save actionable before leaving the panel document.
+    const preference = Promise.withResolvers();
+    const selected = [];
+    await page.route(root + 'auth/language', async (r) => {
+      const body = r.request().postDataJSON();
+      selected.push(body.language);
+      if (selected.length > 1) return r.fulfill({ json: body });
+      await preference.promise;
+      return r.fulfill({ status: 400, json: { error: 'Preference unavailable' } });
+    });
+    const locale = by('[data-language-picker=login] select');
+    await locale.selectOption('de');
+    await by('html[lang=de] [data-language-picker=login] select:enabled').waitFor();
+    const started = page.waitForRequest(root + 'auth/language');
     await by('[data-form=login] [name=password]').fill('disposable-reader-password-for-ui');
     await by('[data-form=login] [type=submit]').press('Enter');
+    await started;
+    await by('#side [data-action=account]').waitFor();
+    assert.equal(page.url(), origin + '/#traefik-dashboard/edge');
+    preference.resolve();
+    const retryLanguage = by('#view [data-action=retry-language]');
+    await retryLanguage.waitFor();
+    assert.deepEqual(selected, ['de']);
+    assert.equal(await by(frame).count(), 0);
+    await retryLanguage.press('Enter');
+    await retryLanguage.waitFor({ state: 'hidden' });
+    await by('#view .language-options[aria-busy=false]').waitFor();
+    assert.deepEqual(selected, ['de', 'de']);
+    await by('#view [data-action=retry]').press('Enter');
     await by(frame).waitFor();
-    assert.equal(new URL(page.url()).hash, '#traefik-dashboard/edge');
+    assert.equal(page.url(), origin + '/traefik.html#edge');
     await page.goto(origin + '/#proxy');
     await by(toggle + '[disabled]').waitFor();
     assert(await by(open).isEnabled());

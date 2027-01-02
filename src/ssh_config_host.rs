@@ -28,7 +28,7 @@ pub(super) fn path(absolute: &str) -> PathBuf {
     }
 }
 
-pub(super) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
+pub(crate) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path)
         .map_err(|error| crate::language::Msg("server.ssh.config_missing").because(error))?;
     // SAFETY: geteuid takes no arguments and returns a scalar.
@@ -536,8 +536,10 @@ pub(super) async fn listeners(service: &Service, port: u16, candidate: Option<u1
         }
     }
     ensure!(seen, crate::language::Msg("server.ssh.listener"));
-    if candidate.is_some()
-        && let Some(socket) = &service.activation
+    // A login over one address family cannot attest the other listener.
+    // A dual-stack trial must still own both sockets at confirmation.
+    if let Some(socket) = &service.activation
+        && (candidate.is_some() || socket.dual_stack())
     {
         socket.bound(&lines, Some(service.pid))?;
     }

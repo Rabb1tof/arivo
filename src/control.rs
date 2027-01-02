@@ -275,6 +275,10 @@ impl std::fmt::Display for Denied {
 impl std::error::Error for Denied {}
 
 async fn node_call(s: &Web, node: &str, op: &str, mut data: Value) -> Result<Value> {
+    if op == "projects" {
+        // This list also establishes service and template ownership.
+        data = json!({});
+    }
     if data.is_object() && !crate::node::Node::read_only(op) && data.get("request_id").is_none() {
         data["request_id"] = json!(Uuid::new_v4());
     }

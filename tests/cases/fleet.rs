@@ -1003,7 +1003,7 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
             &c.first.id,
             "webhook",
             "en",
-            "Deployment · A",
+            "Project change · A",
             "release on A",
         ),
         (

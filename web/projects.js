@@ -50,7 +50,7 @@ import { serverProxy } from './proxy.js';
 import { projectRouting } from './node-routes.js';
 import { protection, readProtection } from './launch-impact.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
-import { pendingRemovals, removeButton } from './instance-removal.js';
+import { busyProjectNotice, pendingRemovals, removeButton } from './instance-removal.js';
 import { checkPublication } from './firewall.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 
@@ -175,6 +175,7 @@ export function projectNumbers(items, s) {
 function instanceStatus(p) {
   const task = deploying(p.id);
   if (task) return taskBadge(task);
+  if (p.runtime?.busy === true) return html`<small class="break">${phrase('first.wait')}</small>`;
   const current = instanceState(p);
   if (current === 'unknown') return html`<span class="tag">${phrase('state.no_data')}</span>`;
   if (current === 'recovery')
@@ -184,6 +185,7 @@ function instanceStatus(p) {
   return status(current === 'running');
 }
 function instanceRow(p, last) {
+  const removable = p.runtime?.busy !== true && instanceState(p) !== 'recovery';
   return html`<div class="deployment">
     <button class="dName" data-action="project" data-id="${p.id}">
       <span class="row"
@@ -198,13 +200,14 @@ function instanceRow(p, last) {
       >
     </div>
     <div class="actions">
-      ${serviceLink(p)}${button('project-logs', phrase('navigation.logs'), { id: p.id, symbol: 'list' })}${iconButton('edit-project', phrase('navigation.settings'), 'settings', p.id)}${instanceState(p) === 'recovery' ? '' : removeButton(p.id, { compact: true, last })}${iconButton('project', phrase('docker.open_instance'), 'more', p.id, 'ghost')}
+      ${serviceLink(p)}${button('project-logs', phrase('navigation.logs'), { id: p.id, symbol: 'list' })}${iconButton('edit-project', phrase('navigation.settings'), 'settings', p.id)}${removable ? removeButton(p.id, { compact: true, last }) : ''}${iconButton('project', phrase('docker.open_instance'), 'more', p.id, 'ghost')}
     </div>
   </div>`;
 }
 export async function projects(signal) {
   const [items, links] = await Promise.all([call('projects', {}, signal), composeLinks(signal)]);
   const interrupted = await pendingRemovals(signal);
+  const busy = items.some((p) => p.runtime?.busy === true);
   const names = [...new Set(items.map((i) => i.project))];
   const blocks = names.map((name) => {
     const list = items.filter((p) => p.project === name);
@@ -219,8 +222,9 @@ export async function projects(signal) {
     </section>`;
   });
   return {
-    view: html`${heading(phrase('project.running', { count: items.filter((i) => instanceState(i) === 'running').length, total: items.length }), html`<div class="actions">${button('go', phrase('software.templates'), { id: 'templates', symbol: 'overview' })}${primary('go', phrase('action.deploy'), 'plus', 'deploy')}</div>`)}
+    view: html`${heading(busy ? phrase('navigation.instances') : phrase('project.running', { count: items.filter((i) => instanceState(i) === 'running').length, total: items.length }), html`<div class="actions">${button('go', phrase('software.templates'), { id: 'templates', symbol: 'overview' })}${primary('go', phrase('action.deploy'), 'plus', 'deploy')}</div>`)}
       <div class="col">
+        ${busy ? busyProjectNotice() : ''}
         ${interrupted}${newDeployments(items)}${linkedCards(links)}${items.length || links?.length || pending().length || interrupted ? blocks : empty(phrase('project.create'))}
       </div>`,
   };
@@ -295,6 +299,7 @@ on('release-history', async (id) => {
 });
 
 function control(p, last) {
+  if (p.runtime?.busy === true) return busyProjectNotice();
   const reason = accessIssue('app-deploy');
   if (reason)
     return html`<div class="col">
@@ -432,7 +437,7 @@ export async function project(signal) {
   const copies = accessIssue('app-backups');
   const logAccess = accessIssue('app-logs', { control: false });
   const publishing = accessIssue('app-deploy') || accessIssue('network');
-  const nextStep = firstStep(p, details, deploying(p.id));
+  const nextStep = p.runtime?.busy === true ? '' : firstStep(p, details, deploying(p.id));
   const actions = control(p, all.filter((v) => v.project === p.project).length === 1);
   return {
     view: html`${top} ${frozen ? html`<div data-frozen-step></div>` : nextStep}
@@ -654,7 +659,7 @@ async function branches(p, items, top, signal) {
   const advanced = r.mode === 'all' || r.mode === 'selected';
   const create = advanced && r.max > 0;
   const instances = html`<section class="card pad">
-    ${heading(phrase('project.instances'), primary('fork', phrase('project.create_instance'), 'plus', p.id))}${all.map((item) => instanceRow(item, all.length === 1))}
+    ${heading(phrase('project.instances'), primary('fork', phrase('project.create_instance'), 'plus', p.id))}${all.some((item) => item.runtime?.busy === true) ? busyProjectNotice() : ''}${all.map((item) => instanceRow(item, all.length === 1))}
   </section>`;
   const automation = target
     ? card(
@@ -790,7 +795,10 @@ on('app-metric', (id) => {
 });
 for (const k of ['project', 'project-logs', 'project-metrics', 'branches', 'fork', 'edit-project'])
   on(k, (id) => go(k, id));
-on('reload-project', () => refresh());
+on('reload-project', (_, source) => {
+  if (source.closest('#modal')) close();
+  refresh();
+});
 on('redeploy', (id) => go('edit-project', id));
 on('edit-variables', (id) => go('edit-project', id, 'variables'));
 on('auto-git', (id) => go('branches', id, 'git'));

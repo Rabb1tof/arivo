@@ -75,7 +75,7 @@ pub fn required(root: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn active(table: &Table) -> bool {
+pub(crate) fn active(table: &Table) -> bool {
     table.values().any(|r| r.enabled && !r.external)
 }
 async fn version(selected: Engine) -> Option<String> {
@@ -112,8 +112,35 @@ async fn version(selected: Engine) -> Option<String> {
 }
 
 pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
+    apply_routes(root, mode, all, None).await
+}
+
+pub(crate) async fn apply_routes(
+    root: &Path,
+    mode: Engine,
+    all: &Table,
+    reviewed_running: Option<bool>,
+) -> Result<()> {
     crate::node_routes::validate(all)?;
+    if mode == Engine::Traefik {
+        routes::guard_start(root)?;
+    }
+    if reviewed_running.is_some() {
+        ensure!(
+            mode == Engine::Traefik && engine(root)? == mode,
+            Msg("server.gateway.rules_services")
+        );
+    }
     if !active(all) {
+        if let Some(expected) = reviewed_running {
+            routes::begin_edit(
+                root,
+                all,
+                expected,
+                traefik::running_verified().await?,
+                None,
+            )?;
+        }
         return stop(root, mode, None).await;
     }
     ensure!(
@@ -132,7 +159,7 @@ pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
         tls::schedule(false).await?;
     }
     match mode {
-        Engine::Traefik => traefik::apply(root, all, &certs).await,
+        Engine::Traefik => traefik::apply(root, all, &certs, reviewed_running).await,
         Engine::Caddy => routes::apply_caddy(root, all, &certs).await,
         Engine::None => unreachable!(),
     }
@@ -557,6 +584,7 @@ fn port_conflicts(all: &Table) -> Result<Vec<Text>> {
 }
 
 fn plan(root: &Path, from: Engine, to: Engine, all: &Table) -> Result<Value> {
+    routes::guard_start(root)?;
     let mut blockers: Vec<Text> = Vec::new();
     if from == to {
         blockers.push(Msg("server.network.selected").into());
@@ -676,6 +704,7 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
         key: "server.network.proxy",
         args: serde_json::json!({"before":from.as_str(),"after":to.as_str()}),
     };
+    routes::guard_start(root)?;
     let mut pending = netchange::begin(root, "proxy", &summary).await?;
     write_atomic(&root.join("pending-network/desired"), to.as_str(), 0o600)?;
     let start = Instant::now();
@@ -777,6 +806,34 @@ mod backup_tests;
 #[cfg(test)]
 mod language_tests {
     use super::*;
+    #[tokio::test]
+    async fn a_first_start_blocks_switches_even_while_the_saved_table_is_empty() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let table = Table::new();
+        let marker = root.join(routes::REFRESH);
+        let original = format!("start:{}\nbackup", "d".repeat(64));
+        write_atomic(&marker, &original, 0o600)?;
+        for to in [Engine::None, Engine::Caddy] {
+            let failure = plan(root, Engine::Traefik, to, &table).unwrap_err();
+            assert_eq!(
+                crate::problem::detail(&failure).key,
+                routes::START_PENDING.0
+            );
+            let request = json!({"acknowledged":true,"key":"stale"});
+            let failure = switch(root, &table, Engine::Traefik, to, &request)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::problem::detail(&failure).key,
+                routes::START_PENDING.0
+            );
+            assert!(!root.join(netchange::STATE).exists());
+            assert_eq!(fs::read_to_string(&marker)?, original);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn proxy_mode_blockers_keep_the_original_review_token() -> Result<()> {
         let home = tempfile::tempdir()?;

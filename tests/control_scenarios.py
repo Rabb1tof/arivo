@@ -807,13 +807,13 @@ class Delegation(unittest.TestCase):
             self.assertTrue(preview["logs"])
             self.assertFalse(preview["restart"])
             key=admin("edit",id=key["id"],version=key["version"],diagnostic=with_logs)["key"]
-            read=dict(id="docker:shop",container="a"*64,period=900)
+            read=dict(id="docker:shop",container="b"*64,period=900)
             self.assertEqual(request("service-log-read",read)["lines"],["test-only-history"])
             for other in ("docker:fixture", "docker:external", "server:journal", "panel:arivo"):
                 request("service-log-read", read | {"id": other}, False)
             request("service-log-export",dict(target="docker:shop",lines=500),False)
             request("service-restart",operation(id="docker:shop"),False)
-            self.assertEqual(engine.actions,["docker:"+"a"*64]*2)
+            self.assertEqual(engine.actions,["docker:"+"b"*64]*2)
             key=admin("edit",id=key["id"],version=key["version"],diagnostic=dict(targets=[target|{"project":"fixture"}]))["key"]
             self.assertEqual([r["id"] for r in request("projects")],["fixture:prod"])
             request("history",dict(series="docker:shop",range=3600),False)

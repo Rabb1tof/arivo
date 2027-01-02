@@ -179,6 +179,55 @@ module.exports = async function instanceRemoval(browser) {
     await go('projects');
     await by('.deployment').first().waitFor();
     assert.equal(await remove(prod).count(), 1);
+    // Keep running=false and the release unchanged. Busy alone must
+    // invalidate a previously reviewed removal before any catalog write.
+    const available = prod.runtime;
+    prod.runtime = { ...available, running: false };
+    await open(prod);
+    await choice('purge').check();
+    const busy = { ...prod.runtime, busy: true, unknown: true };
+    prod.runtime = busy;
+    const waiting = (root) =>
+      by(root + ' [role=status]').filter({ hasText: 'Идёт операция с проектом' });
+    const refresh = (root) => waiting(root).locator('[data-action=reload-project]');
+    await submit.click();
+    await waiting('#modal[open]').waitFor();
+    assert.equal(await form.count(), 0);
+    assert.deepEqual([catalog, calls], [[], []]);
+    await refresh('#modal').press('Enter');
+    await by('#modal[open]').waitFor({ state: 'detached' });
+    await waiting('#view').waitFor();
+    assert.equal(await remove(prod).count(), 0);
+    assert.ok(await remove(dev).isEnabled());
+    await go('project/site%3Aprod');
+    await by('.projectHeader').waitFor();
+    await waiting('#view').waitFor();
+    for (const action of ['stop', 'restart', 'start', 'reconcile', 'remove-instance'])
+      assert.equal(await act(action, prod.id).count(), 0, action);
+    assert.doesNotMatch(await by('#view').innerText(), /Проверьте подключение к Docker/);
+    // An ordinary unknown state still offers the existing diagnosis.
+    prod.runtime = { ...busy, busy: false };
+    await refresh('#view').click();
+    await by('#view')
+      .getByText(/Проверьте подключение к Docker/)
+      .waitFor();
+    assert.ok(await act('stop', prod.id).isEnabled());
+    prod.runtime = available;
+    await by('#view [data-action=reload-project]').click();
+    await remove(prod).waitFor();
+    assert.ok(await act('stop', prod.id).isEnabled());
+    // Opening removal from an older card must also recheck the runtime.
+    prod.runtime = busy;
+    await remove(prod).click();
+    await waiting('#modal[open]').waitFor();
+    assert.equal(await form.count(), 0);
+    prod.runtime = available;
+    await refresh('#modal').click();
+    await by('#modal[open]').waitFor({ state: 'detached' });
+    await remove(prod).waitFor();
+    assert.deepEqual([catalog, calls], [[], []]);
+    await go('projects');
+    await remove(prod).waitFor();
     await open(prod);
     const review = await form.innerText();
     for (const part of [...prod.domains, '18080', '18081', '15353', 'dev'])

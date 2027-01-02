@@ -19,15 +19,12 @@ async fn menu_delivery(
     ch: &Channel,
     message: &str,
 ) -> Result<()> {
+    // This helper represents a current reply composed from the fixture's
+    // snapshot. Legacy queue tests below load their original metadata.
+    let mut wording = locales::Wording::for_tag("telegram", "en");
+    wording.chart_at = Some(node.metrics.latest.borrow().ts);
     let Delivery::Menu(ack) = sender
-        .deliver_telegram(
-            node,
-            fleet,
-            id,
-            ch,
-            message,
-            &locales::Wording::for_tag("telegram", "en"),
-        )
+        .deliver_telegram(node, fleet, id, ch, message, &wording)
         .await?
     else {
         bail!("Test menu not confirmed")
@@ -135,7 +132,9 @@ async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_d
     }
     let pick = field(&keys["inline_keyboard"][0][0], "callback_data");
     assert_eq!(choice.select(scope::parse(pick).unwrap()), "/status");
-    let unavailable = answer_for(&node, &fleet, "/cpu", &choice, en()).await?.text;
+    let unavailable = answer_for(&node, &fleet, "/cpu", &choice, en(), &DisplayClock::new(""))
+        .await?
+        .text;
     assert!(
         unavailable.contains("Offline")
             && unavailable.contains("edge-06")
@@ -143,17 +142,24 @@ async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_d
     );
     db.delete(&format!("device:{}", choice.server)).await?;
     assert!(
-        answer_for(&node, &fleet, "/projects", &choice, en())
-            .await?
-            .text
-            .contains("disconnected")
+        answer_for(
+            &node,
+            &fleet,
+            "/projects",
+            &choice,
+            en(),
+            &DisplayClock::new("")
+        )
+        .await?
+        .text
+        .contains("disconnected")
     );
     assert_eq!(
         choice.select(scope::parse("arivo:pick:local").unwrap()),
         "/status"
     );
     assert!(
-        answer_for(&node, &fleet, "/cpu", &choice, en())
+        answer_for(&node, &fleet, "/cpu", &choice, en(), &DisplayClock::new(""))
             .await?
             .text
             .contains("north-01")
@@ -365,6 +371,8 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     let d = tempfile::tempdir()?;
     let db = Store::open(&d.path().join("db"))?;
     let node = Node::new(db.clone(), d.path().into(), None);
+    let sample = super::super::channels::sample(now());
+    node.metrics.latest.send_replace(Arc::new(sample.clone()));
     let fleet = crate::fleet::Fleet::new(db.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -448,13 +456,14 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         "summary",
         "sample".into(),
         json!(1),
-        Text::literal("Сводка"),
+        ReportKind::Summary.at(sample.ts, server_summary(&sample, "demo")),
     )
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
     let (op, data) = rx.try_recv()?;
     assert_eq!(op, "sendPhoto");
     assert!(!String::from_utf8_lossy(&data).contains("reply_markup"));
+    assert!(String::from_utf8_lossy(&data).contains(&legend(en(), "/status", "")));
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(34));
     reject.store(true, std::sync::atomic::Ordering::SeqCst);
     queue_periodic(
@@ -464,7 +473,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         "summary",
         "sample".into(),
         json!(2),
-        Text::literal("Следующая сводка"),
+        ReportKind::Summary.at(sample.ts, server_summary(&sample, "second")),
     )
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
@@ -473,13 +482,252 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     assert_eq!(op, "sendMessage");
     assert_eq!(
         serde_json::from_slice::<Value>(&data)?["text"],
-        format!("Следующая сводка\n\n{}", legend(en(), "/status"))
+        format!(
+            "{}\n\nOpen Overview → Monitoring to see trends and inspect individual measurements.",
+            server_summary(&sample, "second").english()
+        )
     );
     assert_eq!(
         n.call(&node, "deliveries", json!({})).await?[0]["state"],
         "sent"
     );
+    reject.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Disks and maintenance share the routing topic but contain no graph.
+    // Neither a late summary nor a summary without history has a legend.
+    for (period, report) in [
+        (
+            3,
+            ReportKind::Disks.task(&node, vec![Text::literal("Disk example")]),
+        ),
+        (
+            4,
+            ReportKind::Cleanup.task(&node, vec![Text::literal("Cleanup example")]),
+        ),
+        (
+            5,
+            ReportKind::Care.task(&node, vec![Text::literal("Care example")]),
+        ),
+        (
+            6,
+            ReportKind::Summary.at(
+                now() - 3600,
+                server_summary(&super::super::channels::sample(now() - 3600), "old"),
+            ),
+        ),
+        (
+            7,
+            ReportKind::Summary.at(sample.ts, server_summary(&sample, "no-history")),
+        ),
+    ] {
+        if period == 7 {
+            db.run(|db| {
+                db.execute("DELETE FROM samples", [])?;
+                Ok(())
+            })
+            .await?;
+        }
+        queue_periodic(
+            &db,
+            &rules,
+            "local",
+            "summary",
+            "sample".into(),
+            json!(period),
+            report,
+        )
+        .await?;
+        let original = n.call(&node, "deliveries", json!({})).await?[0]["message"].clone();
+        assert!(
+            !original
+                .as_str()
+                .unwrap()
+                .contains(&legend(en(), "/status", ""))
+        );
+        assert!(n.drain(&node, &fleet, "telegram").await?);
+        let (op, body) = rx.try_recv()?;
+        assert_eq!(op, "sendMessage");
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["text"], original);
+        assert!(rx.try_recv().is_err());
+    }
+    // A reply in the same menu slot still belongs to the old measurement.
+    // Do not reuse the previous chart or show a legend in a text fallback.
+    let queued = now() - 3600;
+    db.run(move |db| {
+        db.execute(
+            "INSERT INTO deliveries(id,ts,channel,node,message,state,due,tries)
+             VALUES(90,?1,'telegram','local','Earlier reading','waiting',?1,0)",
+            [queued],
+        )?;
+        Ok(())
+    })
+    .await?;
+    db.save("tg-menu", &91).await?;
+    db.save("tg-reply:90", &"/status").await?;
+    for chart_at in [None, Some(now() - 90)] {
+        let mut photo = json!([91, queued / 60, "/status", "local", 6, "en"]);
+        let mut wording = locales::Wording::for_tag("telegram", "en");
+        if chart_at.is_some() {
+            photo.as_array_mut().unwrap().push(json!(""));
+            wording.description = legend(en(), "/status", "");
+        }
+        db.save("tg-photo", &photo).await?;
+        wording.chart_at = chart_at;
+        let _ = n
+            .deliver_telegram(&node, &fleet, 90, &ch, "Earlier reading", &wording)
+            .await?;
+        let (op, body) = rx.try_recv()?;
+        assert_eq!(op, "sendMessage");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?["text"],
+            "Earlier reading"
+        );
+    }
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_summary_queue_keeps_text_and_cached_images_after_restart() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("legacy.db");
+    let earlier = now() - 3600;
+    let original = crate::chart::cover(&super::super::channels::sample(earlier), earlier, None)?;
+    let encoded = STANDARD.encode(&original);
+    // The rc.2 receipt did not record the measurement instant. Both a
+    // resource summary and a cleanup preview could have a summary marker.
+    let saved = {
+        let db = Store::open(&file)?;
+        db.run(move |db| {
+            let mut rows = Vec::new();
+            for channel in ["telegram", "discord"] {
+                for (text, cached) in [
+                    ("Summary\nCPU  4%", false),
+                    ("Cleanup preview", false),
+                    ("Original retry", true),
+                ] {
+                    enqueue(db, channel, "local", text, false)?;
+                    let id = db.last_insert_rowid();
+                    db.execute(
+                        "UPDATE deliveries SET ts=?1,due=?1 WHERE id=?2",
+                        [earlier, id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO delivery_text(delivery_id,language) VALUES(?1,'en')",
+                        [id],
+                    )?;
+                    crate::store::put(
+                        db,
+                        &format!("delivery-words:{id}"),
+                        &json!({"tag":"en","note":"Legacy note","description":""}),
+                    )?;
+                    report_metadata(db, id, channel, "local", false)?;
+                    if cached {
+                        crate::store::put(db, &format!("delivery-image:{id}"), &encoded)?;
+                    }
+                    rows.push((id, channel, text, cached));
+                }
+            }
+            Ok(rows)
+        })
+        .await?
+    };
+    let db = Store::open(&file)?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    node.metrics
+        .latest
+        .send_replace(Arc::new(super::super::channels::sample(now())));
+    db.run(|db| {
+        let minute = now() / 60 * 60;
+        for i in 1..=15 {
+            db.execute(
+                "INSERT INTO samples(resolution,ts,series,cpu,ram,elapsed)
+                        VALUES(60,?1,'host',92,1200,60)",
+                [minute - i * 60],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    // A current chart really is available. The old delivery must never use it.
+    assert!(
+        media::picture(&node, &fleet, "local", "/status", 6, "")
+            .await
+            .is_some()
+    );
+    for (id, channel, text, cached) in saved {
+        let words = db
+            .run(move |db| locales::Wording::load(db, id, channel, "en"))
+            .await?;
+        assert_eq!(words.note, "Legacy note");
+        assert!(words.chart_at.is_none());
+        let picture = if channel == "discord" {
+            media::report_picture(&node, &fleet, id, 6, &words).await?
+        } else {
+            let selected = db
+                .load::<String>(&format!("tg-summary:{id}"))
+                .await?
+                .unwrap();
+            media::delivery_picture(&node, &fleet, id, &selected, "/status", 6, (en(), &words))
+                .await?
+        };
+        assert_eq!(picture.as_deref(), cached.then_some(original.as_slice()));
+        let stored = db
+            .run(move |db| {
+                Ok(
+                    db.query_row("SELECT message FROM deliveries WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .await?;
+        assert_eq!(stored, text);
+    }
+    let cover = locales::Wording::for_tag("telegram", "en");
+    assert!(
+        media::delivery_picture(&node, &fleet, 99, "local", "/start", 6, (en(), &cover))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_metric_charts_require_the_original_reading_to_be_current() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("db"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db);
+    let recent = now() - 10;
+    for (timestamp, expected) in [(0, None), (now() - 300, None), (recent, Some(recent))] {
+        node.metrics
+            .latest
+            .send_replace(Arc::new(super::super::channels::sample(timestamp)));
+        for page in ["/status", "/cpu", "/disk", "/ram"] {
+            let answer = answer_for(
+                &node,
+                &fleet,
+                page,
+                &Choice::default(),
+                en(),
+                &DisplayClock::new("UTC"),
+            )
+            .await?;
+            assert_eq!(answer.chart_at, expected, "{page}");
+            assert!(!answer.text.contains(&legend(en(), page, "UTC")));
+        }
+        let welcome = answer_for(
+            &node,
+            &fleet,
+            "/start",
+            &Choice::default(),
+            en(),
+            &DisplayClock::new("UTC"),
+        )
+        .await?;
+        assert!(welcome.chart_at.is_some());
+    }
     Ok(())
 }
 
@@ -1000,20 +1248,22 @@ impl Notifications {
             ("/deploys", "only-edge-deploy".into()),
             ("/security", "only-edge-security".into()),
         ] {
-            let reply = answer_for(node, fleet, page, &choice, en()).await?.text;
+            let reply = answer_for(node, fleet, page, &choice, en(), &DisplayClock::new(""))
+                .await?
+                .text;
             assert!(reply.contains(&contains), "missing {page}");
             assert!(!reply.contains("hub-only") && !reply.contains("edge-env-private"));
         }
         let mut hashes = std::collections::BTreeSet::new();
         for hours in [1, 6, 24, 168] {
-            let pic = media::picture(node, fleet, &choice.server, "/cpu", hours)
+            let pic = media::picture(node, fleet, &choice.server, "/cpu", hours, "")
                 .await
                 .context("remote PNG")?;
             assert!(pic.starts_with(b"\x89PNG"));
             assert!(hashes.insert(crate::util::digest(&pic)));
         }
         assert!(
-            media::picture(node, fleet, "local", "/cpu", 6)
+            media::picture(node, fleet, "local", "/cpu", 6, "")
                 .await
                 .is_none()
         );
@@ -1133,11 +1383,19 @@ async fn every_telegram_page_renders_from_the_destination_and_keeps_actions_inva
     ] {
         let language = crate::language::resolve("telegram", tag);
         for ((cmd, _), word) in PAGES.iter().zip(words) {
-            let answer = answer_for(&node, &fleet, cmd, &choice, language).await?;
+            let answer = answer_for(
+                &node,
+                &fleet,
+                cmd,
+                &choice,
+                language,
+                &DisplayClock::new(""),
+            )
+            .await?;
             assert!(answer.text.contains(word), "{tag} {cmd} {}", answer.text);
             assert!(!answer.text.contains("L-"), "{tag} {cmd} {}", answer.text);
             assert_eq!(
-                answer.chart,
+                answer.chart_at.is_some(),
                 *cmd == "/start" || scope::CHARTS.contains(cmd)
             );
             if *cmd == "/help" {
@@ -1198,7 +1456,7 @@ async fn destination_locale_fixture_survives_retry_and_restart() -> Result<()> {
         }
         assert!(rendered.contains("Pamięć · 25,3%"), "{rendered}");
         assert_eq!(
-            legend(locale, "/status"),
+            legend(locale, "/status", ""),
             "1 · Procesor   2 · Pamięć   3 · Dysk\nCzas moskiewski (MSK, UTC+3)"
         );
         for (count, expected) in [
@@ -1363,7 +1621,7 @@ fn saved_keyboard_actions_and_attachment_labels_stay_within_provider_limits() {
             words.note.contains("arivo.txt") && discord_body(&words.note).is_some(),
             "{tag}"
         );
-        let cover = legend(crate::language::resolve("discord", tag), "/start");
+        let cover = legend(crate::language::resolve("discord", tag), "/start", "");
         assert!(
             words.description.encode_utf16().count() + cover.encode_utf16().count() <= 1024,
             "{tag}"

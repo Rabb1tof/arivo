@@ -678,16 +678,34 @@ async fn report(
         } else {
             vec![message]
         };
-        s.notify
+        let delivery = s
+            .notify
             .scheduled(
                 &s.node.db,
                 &r.node,
                 topic,
                 format!("event-sent:{}", r.id),
                 json!([r.generation, status]),
-                body,
+                crate::notify::ReportKind::Rule.task(&s.node, body),
             )
             .await?;
+        if !delivery.full.is_empty() {
+            // An action may have completed before its report was queued.
+            // Do not change the latch, repeat the action or overwrite a
+            // newer result if the owner changed this rule meanwhile.
+            let _hold = s.maintenance.triggers.lock().await;
+            if let Ok(mut current) = read(s, r.id).await
+                && current.generation == r.generation
+                && current.last == r.last
+            {
+                let prior = current
+                    .last_labels
+                    .read("message", field(&current.last, "message"));
+                current.last["message"] =
+                    json!(current.last_labels.set("message", delivery.annotate(prior)));
+                current.save(s).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -1386,7 +1404,8 @@ mod tests {
         let body = field(&queue[0], "message");
         assert!(body.starts_with("edge.example · Updates available (9), including important updates. Showing 8.\npackage-10:amd64 · Important system package · 1.2 → 1.3\n"), "{body}");
         assert_eq!(body.matches("1.2 → 1.3").count(), 8);
-        assert!(body.ends_with("Maintenance → Updates.\nNotification rule · Ops"));
+        assert!(body.contains("Maintenance → Updates.\nNotification rule · Ops\nTime  "));
+        assert!(body.ends_with(" UTC"));
         for excluded in [
             "package-0:",
             "package-1:",
@@ -1396,6 +1415,74 @@ mod tests {
             assert!(!body.contains(excluded));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_notification_channel_keeps_the_completed_action_and_the_original_latch()
+    -> Result<()> {
+        use super::super::super::jobs::guards::fixture;
+        let (_dir, s, _listener) = fixture().await?;
+        let db = &s.node.db;
+        let mut r = rule();
+        r.spec.signal = "updates".into();
+        r.spec.action = "notify".into();
+        r.spec.dry_run = false;
+        let operation = Uuid::new_v4();
+        r.pending = Some(Reservation {
+            operation,
+            boot: s.maintenance.boot,
+            expires: now() + 120,
+            approval: false,
+        });
+        r.latch = Some("already-processed".into());
+        r.save(&s).await?;
+        db.save(
+            "channels",
+            &json!({"channels":{"webhook":{"enabled":true},"mail":{"enabled":true}},
+            "rules":{&r.node:{"routes":{"updates":["webhook","mail"]}}}}),
+        )
+        .await?;
+        db.run(|db| {
+            for _ in 0..64 {
+                db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local','busy','waiting',1,0)",[])?;
+            }
+            Ok(())
+        }).await?;
+        for _ in 0..2 {
+            finish(
+                &s,
+                r.id,
+                operation,
+                "done",
+                Msg("server.trigger.met").into(),
+                None,
+            )
+            .await?;
+        }
+        let current = read(&s, r.id).await?;
+        assert!(current.pending.is_none());
+        assert_eq!(current.latch, r.latch);
+        assert_eq!(current.last["status"], "done");
+        let message = field(&current.last, "message");
+        assert!(
+            message.contains(&Msg("server.trigger.met").english())
+                && message.contains("Notification queue full"),
+            "{message}"
+        );
+        assert_eq!(db.events(Some("alert".into()), 10).await?.len(), 1);
+        assert_eq!(db.events(Some("integration".into()), 10).await?.len(), 1);
+        db.run(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM deliveries WHERE channel='mail'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

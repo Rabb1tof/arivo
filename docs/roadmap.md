@@ -10,6 +10,14 @@ Version links lead to GitHub milestones. Issue numbers lead to scenarios and acc
 
 All builds published in this cycle are prereleases. Milestones 0.15.0 and 0.16.0 merged through separate PRs without installable releases. Their capabilities are part of cumulative 0.17.0. [Installation and channel selection](release-channels.md).
 
+## 0.20.0-rc.3 · SSH protection and Dashboard access
+
+[Upgrade steps and rollback](release-channels.md#upgrade-to-0200-rc3)
+
+- Check [SSH access](ssh.md) and correct a mismatched Fail2ban port. Review a new SSH port with an optional matching protection change and a timed rollback.
+- Open [Traefik Dashboard](proxy.md#view-traefik-dashboard) on a separate page. Choose a [message time zone](operations.md#notification-delivery) per destination. Keep the display language across tabs and sign-ins.
+- Refresh running services without repeating a full systemd and Docker scan for every short-lived unit.
+
 ## 0.20.0-rc.2 · SSH monitoring, page recovery and notifications
 
 [Upgrade steps and rollback](release-channels.md#upgrade-to-0200-rc2)

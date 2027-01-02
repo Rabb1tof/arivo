@@ -78,6 +78,7 @@ WRAPPER
             libsqlite3-sys hashbrown rustls-webpki axum nom http instant-acme der sha2 ring lettre rusqlite
             time reqwest curve25519-dalek annotate-snippets der-parser yasna argon2
             miniz_oxide toml_parser webauthn-rs-proto tokio-rustls x509-parser rcgen
+            anyhow memchr url bytes jiff-core
         )
         for dependency in "${compact[@]}"; do
             settings+=(--config "profile.dev.package.$dependency.opt-level=\"s\"")

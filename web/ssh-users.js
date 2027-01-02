@@ -31,10 +31,11 @@ import {
 import { state, go, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { canListLinux } from './linux-accounts.js';
-import { attach, inspect, permitted, recoveryUsers, secure } from './ssh-screen.js';
+import { attach, inspect, permitted, recoveryUsers, secure, sshBusy } from './ssh-screen.js';
 import { credentials, connections, newKey } from './ssh-credentials.js';
 import { policyCard, watchPolicy } from './ssh-policy.js';
-import { protection } from './ssh-protection.js';
+import { protection, inspectProtection } from './ssh-ports.js';
+import './ssh-protection.js';
 import './ssh-bulk.js';
 import { terminal } from './ssh-terminal.js';
 
@@ -183,12 +184,12 @@ function access(info, ctx) {
                                 · ${time(g.expires)}</small
                               >
                             </div>
-                            ${legacy && !ctx.config?.pending && (info.revocable ?? info.managed) && writeAllowed() ? button('ssh-revoke', g.expired ? phrase('ssh_users.remove') : phrase('identity.cancel'), { id: g.id, kind: 'danger' }) : ''}
+                            ${legacy && !sshBusy(ctx) && (info.revocable ?? info.managed) && writeAllowed() ? button('ssh-revoke', g.expired ? phrase('ssh_users.remove') : phrase('identity.cancel'), { id: g.id, kind: 'danger' }) : ''}
                           </div>`,
                       )
                     : html`<small>${phrase('ssh_users.no_keys')}</small>`
               }
-              ${legacy && !ctx.config?.pending && info.managed && writeAllowed() ? html`<div class="actions">${primary('ssh-grant', phrase('ssh_users.grant'), 'plus')}</div>` : ''}
+              ${legacy && !sshBusy(ctx) && info.managed && writeAllowed() ? html`<div class="actions">${primary('ssh-grant', phrase('ssh_users.grant'), 'plus')}</div>` : ''}
               <small>${phrase('ssh_users.expiry')}</small>
             </div>`,
           )
@@ -283,10 +284,9 @@ export async function sshUsers(signal) {
   const top = heading(
     info ? userTitle(info) + ' · ' + server(node) : server(node),
     html`<div class="actions">
-      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', phrase('ssh_users.access'), 'plus') : ''}
       ${!user && ctx.owner ? button('ssh-terminal-picker', phrase('ssh_users.web'), { symbol: 'terminal' }) : ''}
-      ${!user && ctx.owner && secure() ? button('ssh-assignments', phrase('ssh_users.issued')) : ''}
-      ${canListLinux() ? button('go', phrase('navigation.linux'), { id: 'linux-users' }) : ''}
+      ${!user && ctx.owner ? button('ssh-journal', phrase('jail.log'), { symbol: 'journal' }) : ''}
+      ${info && canListLinux() ? button('go', phrase('navigation.linux'), { id: 'linux-users' }) : ''}
       ${info ? button('go', phrase('ssh_users.all'), { id: 'ssh-users' }) : ''}
       ${info || !ctx.config?.settings ? button('retry', phrase('action.refresh'), { symbol: 'rotate' }) : ''}
     </div>`,
@@ -302,7 +302,7 @@ export async function sshUsers(signal) {
           ctx.owner &&
           ctx.user === info.user &&
           ['add-key', 'terminal'].includes(state.tab) &&
-          !ctx.config?.pending
+          !sshBusy(ctx)
         ) {
           const next = state.tab;
           history.replaceState({ arivoNode: node }, '', '#ssh-users/' + encodeURIComponent(user));
@@ -333,21 +333,28 @@ export async function sshUsers(signal) {
   };
   return {
     view: html`<div class="col" id="ssh-page">
-      ${top}${notice}${policyCard(ctx)}
+      ${top} ${ctx.config?.pending ? policyCard(ctx) : ''} ${protection(ctx)}
+      ${!ctx.config?.pending ? policyCard(ctx) : ''}
       ${card(
         phrase('navigation.linux_users'),
         html`<div class="col">
+          ${notice}
           ${field('ssh-filter', phrase('ssh_users.search'), '', { type: 'search', placeholder: phrase('ssh_users.query') })}
           ${directory.partial ? html`<small>${phrase('ssh_users.partial')}</small>` : ''}
           <div id="ssh-directory">${render('')}</div>
         </div>`,
+        html`<div class="actions">
+          ${!sshBusy(ctx) && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', phrase('ssh_users.access'), 'plus') : ''}
+          ${ctx.owner && secure() ? button('ssh-assignments', phrase('ssh_users.issued')) : ''}
+          ${canListLinux() ? button('go', phrase('navigation.linux'), { id: 'linux-users' }) : ''}
+        </div>`,
       )}
       ${card(phrase('ssh_users.sessions'), sessions(directory.sessions), '', phrase('ssh_users.who'))}
-      ${protection(ctx)}
     </div>`,
     dispose,
     mount() {
       mount();
+      inspectProtection(ctx);
       const search = $('[name=ssh-filter]');
       if (keyEntry === node) {
         keyEntry = undefined;
@@ -366,6 +373,7 @@ on('ssh-open', (node) => {
   );
 });
 on('ssh-user', (id) => go('ssh-users', id));
+on('ssh-journal', () => go('security', state.node));
 function editor(ctx, grant) {
   const { node, info, directory } = ctx;
   const accounts = recoveryUsers(directory.users, ctx.config).map((u) => [u.user, userTitle(u)]);

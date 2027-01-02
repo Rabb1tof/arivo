@@ -18,6 +18,14 @@ use std::{
 #[path = "firewall.rs"]
 pub(crate) mod firewall;
 pub(crate) const REFRESH: &str = "refresh-traefik-routes";
+// rc.2 checks only presence. Current discovery can distinguish a binary
+// change from an interrupted route edit, which requires full publication.
+const DASHBOARD_MARKER: &[u8] = b"dashboard";
+const START_MARKER: &[u8] = b"start:";
+const START_HEADER: usize = START_MARKER.len() + 64;
+const START_LIMIT: u64 = 48 * 1024 * 1024;
+pub(crate) const START_PENDING: crate::language::Msg =
+    crate::language::Msg("server.node_routes.recover_start");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Route {
@@ -1385,6 +1393,14 @@ pub(crate) async fn commit_table(
 /// reload after a reboot or a container restart. Never start a stopped app.
 pub async fn refresh(root: &Path) -> Result<Value> {
     let before = list(root)?;
+    let pending = refresh_marker(root)?;
+    if let Some(marker) = pending.as_deref().filter(|v| v.starts_with(START_MARKER)) {
+        recover_start(root, &before, marker, async || {
+            crate::traefik::restore_start(root).await
+        })
+        .await?;
+        return Ok(json!({}));
+    }
     let mut all = before.clone();
     let ids = all
         .values()
@@ -1459,8 +1475,12 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     // The usual read-only discovery must not block a deploy while inspecting
     // Docker. Only commit if the route table and releases are still current.
     let recover = root.join(REFRESH);
-    let interrupted = recover.try_exists()?;
-    if all != before || !updates.is_empty() || interrupted {
+    let interrupted = pending.is_some();
+    // The first rc.2 -> rc.3 switch runs the old updater. A matching
+    // redirect-only generation therefore needs discovery without a marker.
+    let migrate =
+        !interrupted && all == before && crate::traefik::dashboard_pending(root, &before)?;
+    if all != before || !updates.is_empty() || interrupted || migrate {
         let _lock = crate::runtime::lock(root)?;
         ensure!(
             list(root)? == before,
@@ -1474,18 +1494,275 @@ pub async fn refresh(root: &Path) -> Result<Value> {
                 crate::language::Msg("server.gateway.release_changed")
             );
         }
-        if all != before || interrupted {
+        // The flag observed before acquiring the lock may already have
+        // been cleared by another successful publication.
+        let marker = refresh_marker(root)?;
+        ensure!(
+            !marker
+                .as_deref()
+                .is_some_and(|v| v.starts_with(START_MARKER)),
+            crate::language::Msg("server.gateway.routes_changed")
+        );
+        if all != before || marker.as_deref() == Some(b"1") {
+            if marker.as_deref() == Some(DASHBOARD_MARKER) {
+                ensure!(
+                    crate::traefik::running_verified().await?,
+                    crate::traefik::DASHBOARD_REFRESH
+                );
+            }
             apply(root, &all).await?;
             write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
-            if interrupted && recover.try_exists()? {
+            if marker.is_some() && refresh_marker(root)? == marker {
                 fs::remove_file(recover)?;
             }
+        } else if marker.as_deref() == Some(DASHBOARD_MARKER)
+            || migrate && crate::traefik::dashboard_pending(root, &before)?
+        {
+            mark_dashboard(root)?;
+            Box::pin(crate::traefik::refresh_dashboard(root, &before))
+                .await
+                .map_err(|error| crate::traefik::DASHBOARD_REFRESH.because(error))?;
+            ensure!(
+                list(root)? == before && refresh_marker(root)?.as_deref() == Some(DASHBOARD_MARKER),
+                crate::traefik::DASHBOARD_REFRESH
+            );
+            fs::remove_file(recover)?;
         }
         for item in updates {
             crate::runtime::save(root, &item)?;
         }
     }
     Ok(json!(runtimes))
+}
+
+fn table_digest(table: &BTreeMap<String, Route>) -> Result<String> {
+    Ok(crate::util::digest(serde_json::to_vec(table)?))
+}
+
+// A first publication can be interrupted with new routes live and the old
+// table still on disk. That table belonged to a stopped proxy. Never bring
+// its sites online as compensation. A commit already verified its provider.
+async fn recover_start(
+    root: &Path,
+    before: &BTreeMap<String, Route>,
+    marker: &[u8],
+    stop: impl AsyncFnOnce() -> Result<()>,
+) -> Result<()> {
+    let _lock = crate::runtime::lock(root)?;
+    ensure!(
+        list(root)? == *before && refresh_marker(root)?.as_deref() == Some(marker),
+        crate::language::Msg("server.gateway.routes_changed")
+    );
+    if marker.strip_prefix(START_MARKER) == Some(table_digest(before)?.as_bytes()) {
+        ensure!(
+            crate::gateway::engine(root)? == crate::gateway::Engine::Traefik,
+            crate::language::Msg("server.gateway.rules_services")
+        );
+        stop().await?;
+    }
+    fs::remove_file(root.join(REFRESH))?;
+    Ok(())
+}
+
+// Called under deployment.lock, with the same systemd result that decides
+// whether publication will start Traefik. A stale plan never arms recovery.
+pub(crate) fn begin_edit(
+    root: &Path,
+    next: &BTreeMap<String, Route>,
+    expected: bool,
+    running: bool,
+    backup: Option<Vec<u8>>,
+) -> Result<()> {
+    let marker = refresh_marker(root)?;
+    ensure!(
+        expected == running
+            && marker
+                .as_deref()
+                .is_none_or(|v| running && !v.starts_with(START_MARKER)),
+        crate::language::Msg("server.gateway.rules_services")
+    );
+    if running {
+        write_atomic(&root.join(REFRESH), b"1", 0o600)?;
+    } else if crate::gateway::active(next) {
+        let mut bytes = backup.ok_or(START_PENDING)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 + (START_HEADER as u64) < START_LIMIT,
+            START_PENDING
+        );
+        let mut header = START_MARKER.to_vec();
+        header.extend_from_slice(table_digest(&list(root)?)?.as_bytes());
+        header.push(b'\n');
+        bytes.splice(..0, header);
+        write_atomic(&root.join(REFRESH), bytes, 0o600)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_marker(root: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join(REFRESH);
+    if !path.try_exists()? && !path.is_symlink() {
+        return Ok(None);
+    }
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_file() && meta.len() <= START_LIMIT, START_PENDING);
+    // Status reads never load the provider backup. The root-only record
+    // is published and retired atomically with its reconciliation marker.
+    let mut bytes = Vec::new();
+    fs::File::open(&path)?
+        .take(START_HEADER as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.starts_with(START_MARKER) {
+        ensure!(
+            bytes.len() == START_HEADER + 1
+                && bytes.pop() == Some(b'\n')
+                && meta.len() > START_HEADER as u64 + 1
+                && meta.permissions().mode() & 0o777 == 0o600
+                && trusted_file(&path)?,
+            START_PENDING
+        );
+    }
+    ensure!(
+        bytes == b"1"
+            || bytes == DASHBOARD_MARKER
+            || bytes.strip_prefix(START_MARKER).is_some_and(|s| {
+                s.len() == 64
+                    && s.iter()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            }),
+        crate::traefik::DASHBOARD_REFRESH
+    );
+    Ok(Some(bytes))
+}
+
+pub(crate) fn guard_start(root: &Path) -> Result<()> {
+    ensure!(
+        refresh_marker(root)?
+            .as_deref()
+            .is_none_or(|v| !v.starts_with(START_MARKER)),
+        START_PENDING
+    );
+    Ok(())
+}
+
+// write_atomic can report a failed directory sync after the rename. Return
+// the decision to the prior table before stopping the verified provider.
+// On interruption, discovery then knows which side of the commit survived.
+pub(crate) fn restore_start_table(
+    root: &Path,
+    before: &BTreeMap<String, Route>,
+    proposed: &BTreeMap<String, Route>,
+) -> Result<()> {
+    let marker = refresh_marker(root)?.ok_or(START_PENDING)?;
+    ensure!(
+        marker.strip_prefix(START_MARKER) == Some(table_digest(before)?.as_bytes()),
+        START_PENDING
+    );
+    let current = list(root)?;
+    if &current == proposed {
+        write_atomic(
+            &root.join("routes.json"),
+            serde_json::to_vec(before)?,
+            0o600,
+        )?;
+    } else {
+        ensure!(&current == before, START_PENDING);
+    }
+    ensure!(&list(root)? == before, START_PENDING);
+    Ok(())
+}
+
+// A synchronous refusal can retire its own marker only after restoring
+// the provider, under deployment.lock, before committing any new table.
+pub(crate) fn finish_restored_start(root: &Path) -> Result<()> {
+    let marker = refresh_marker(root)?.ok_or(START_PENDING)?;
+    ensure!(
+        marker.strip_prefix(START_MARKER) == Some(table_digest(&list(root)?)?.as_bytes()),
+        START_PENDING
+    );
+    fs::remove_file(root.join(REFRESH))?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn start_backup(root: &Path) -> Result<Vec<u8>> {
+    let marker = refresh_marker(root)?.ok_or(START_PENDING)?;
+    ensure!(marker.starts_with(START_MARKER), START_PENDING);
+    let mut bytes = crate::runtime::read_limited(&root.join(REFRESH), START_LIMIT)?;
+    ensure!(
+        bytes.starts_with(&marker) && bytes.get(START_HEADER) == Some(&b'\n'),
+        START_PENDING
+    );
+    bytes.drain(..=START_HEADER);
+    Ok(bytes)
+}
+
+fn mark_dashboard(root: &Path) -> Result<()> {
+    if refresh_marker(root)?.is_none() {
+        write_atomic(&root.join(REFRESH), DASHBOARD_MARKER, 0o600)?;
+    }
+    Ok(())
+}
+
+pub(crate) const DASHBOARD_ROLLBACK: crate::language::Msg =
+    crate::language::Msg("server.dashboard.rollback");
+
+fn dashboard_bindings(root: &Path) -> Result<Option<BTreeMap<String, Route>>> {
+    if crate::gateway::engine(root)? != crate::gateway::Engine::Traefik
+        || !crate::dashboard::enabled(root)?
+        || root.join("kept-apps").try_exists()?
+    {
+        return Ok(None);
+    }
+    let table = list(root)?;
+    Ok(table
+        .values()
+        .any(|r| crate::dashboard::Site::active(&table, r).is_some())
+        .then_some(table))
+}
+
+pub(crate) fn dashboard_rollback(root: &Path) -> Result<()> {
+    if dashboard_bindings(root)?.is_some() {
+        ensure!(
+            refresh_marker(root)?.is_none()
+                && crate::gateway::running(crate::gateway::Engine::Traefik),
+            DASHBOARD_ROLLBACK
+        );
+    }
+    Ok(())
+}
+
+// Called only under deployment.lock, before switching a panel binary.
+// The outgoing version may be the last one that understands the newer
+// provider. Leave the existing marker untouched if a route edit needs it.
+pub(crate) async fn dashboard_switch(root: &Path, legacy: bool) -> Result<()> {
+    prepare_dashboard_switch(root, legacy, async |table| {
+        if !crate::gateway::running(crate::gateway::Engine::Traefik)
+            || !crate::traefik::running_verified().await?
+        {
+            return Ok(false);
+        }
+        crate::traefik::dashboard_pending(root, table)?;
+        Ok(true)
+    })
+    .await
+}
+
+async fn prepare_dashboard_switch(
+    root: &Path,
+    legacy: bool,
+    check: impl AsyncFnOnce(&BTreeMap<String, Route>) -> Result<bool>,
+) -> Result<()> {
+    let Some(table) = dashboard_bindings(root)? else {
+        return Ok(());
+    };
+    let operative = refresh_marker(root)?.is_none() && check(&table).await?;
+    ensure!(!legacy || operative, DASHBOARD_ROLLBACK);
+    if operative {
+        mark_dashboard(root)?;
+    }
+    Ok(())
 }
 
 /// Only a managed .test route may reach the local Caddy listener. The client
@@ -1541,6 +1818,7 @@ pub(crate) static PROBE: std::sync::LazyLock<String> =
 pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     hostname(domain)?;
     let _guard = crate::runtime::lock(root)?;
+    guard_start(root)?;
     let all = list(root)?;
     let engine = crate::gateway::engine(root)?;
     ensure!(
@@ -1743,6 +2021,186 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_first_commit_restores_the_decision_before_stopping_the_provider() -> Result<()>
+    {
+        use crate::node_routes::{Kind, tests::example};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let site = example(Kind::Http, "shop.test", "/", 8731, 0);
+        let before = BTreeMap::new();
+        let next = BTreeMap::from([(site.instance.clone(), site)]);
+        let marker = root.join(REFRESH);
+        let publish = async |root: &Path, table: &BTreeMap<String, Route>| -> Result<()> {
+            if table == &next {
+                begin_edit(root, table, false, false, Some(b"backup".to_vec()))?;
+                fs::write(root.join("provider"), b"running")?;
+            } else {
+                assert_eq!(list(root)?, next);
+                restore_start_table(root, &before, &next)?;
+                assert_eq!(list(root)?, before);
+                assert_eq!(fs::read(root.join("provider"))?, b"running");
+                assert!(marker.exists());
+                fs::write(root.join("provider"), b"stopped")?;
+                finish_restored_start(root)?;
+            }
+            Ok(())
+        };
+        let failed = || -> Result<()> {
+            assert_eq!(list(root)?, next);
+            bail!("failure after rename")
+        };
+        let error = commit_table(root, &before, &next, failed, publish)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "failure after rename");
+        assert_eq!(list(root)?, before);
+        assert_eq!(fs::read(root.join("provider"))?, b"stopped");
+        assert!(!marker.exists());
+        begin_edit(root, &next, false, false, Some(b"backup".to_vec()))?;
+        restore_start_table(root, &before, &next)?;
+        assert!(restore_start_table(root, &next, &before).is_err());
+        assert!(marker.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_reviews_and_uncommitted_starts_never_activate_the_old_table() -> Result<()>
+    {
+        use crate::node_routes::{Kind, tests::example};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("gateway"), "traefik")?;
+        let site = example(Kind::Http, "shop.test", "/", 8731, 0);
+        let before = BTreeMap::from([(site.instance.clone(), site)]);
+        let mut next = before.clone();
+        let alias = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+        next.insert(alias.instance.clone(), alias);
+        let table = root.join("routes.json");
+        fs::write(&table, serde_json::to_vec(&before)?)?;
+        for expected in [true, false] {
+            assert!(begin_edit(root, &next, expected, !expected, None).is_err());
+            assert!(refresh_marker(root)?.is_none());
+        }
+        begin_edit(root, &BTreeMap::new(), false, false, None)?;
+        assert!(refresh_marker(root)?.is_none());
+        let backup = b"private provider backup".to_vec();
+        begin_edit(root, &next, false, false, Some(backup.clone()))?;
+        let marker = refresh_marker(root)?.unwrap();
+        assert!(marker.starts_with(START_MARKER));
+        assert_eq!(marker.len(), START_HEADER);
+        assert_eq!(start_backup(root)?, backup);
+        assert!(guard_start(root).is_err());
+        let retry = retry_https(root, "shop.example.org").await.unwrap_err();
+        assert_eq!(crate::problem::detail(&retry).key, START_PENDING.0);
+        assert!(!root.join("last-https-retry").exists());
+        assert_eq!(start_backup(root)?, backup);
+        assert!(begin_edit(root, &next, true, true, None).is_err());
+        assert!(
+            recover_start(root, &before, &marker, async || bail!("stop failed"))
+                .await
+                .is_err()
+        );
+        assert_eq!(refresh_marker(root)?.as_deref(), Some(marker.as_slice()));
+        let mut stopped = false;
+        recover_start(root, &before, &marker, async || {
+            stopped = true;
+            Ok(())
+        })
+        .await?;
+        assert!(stopped && refresh_marker(root)?.is_none());
+        assert_eq!(list(root)?, before);
+        guard_start(root)?;
+        begin_edit(root, &next, false, false, Some(backup.clone()))?;
+        finish_restored_start(root)?;
+        assert!(refresh_marker(root)?.is_none());
+        begin_edit(root, &next, false, false, Some(backup))?;
+        fs::write(&table, serde_json::to_vec(&next)?)?;
+        assert!(finish_restored_start(root).is_err());
+        let never = async || panic!("must not stop a committed site");
+        assert!(recover_start(root, &before, &marker, never).await.is_err());
+        recover_start(root, &next, &marker, never).await?;
+        assert!(refresh_marker(root)?.is_none());
+        begin_edit(root, &before, true, true, None)?;
+        assert_eq!(refresh_marker(root)?.as_deref(), Some(b"1".as_slice()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_switch_preserves_pending_edits_and_reconciles_only_a_live_local_binding()
+    -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let marker = root.join(REFRESH);
+        let mut panel = example(Kind::Http, "panel.example.org", "/", 8731, 0);
+        panel.target = "127.0.0.1:8731".into();
+        panel.instance = "@panel".into();
+        panel.editor = None;
+        let alias = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+        let mut table = BTreeMap::from([
+            (panel.host.clone(), panel),
+            (alias.instance.clone(), alias.clone()),
+        ]);
+        let save = |table: &BTreeMap<String, Route>| {
+            write_atomic(&root.join("routes.json"), serde_json::to_vec(table)?, 0o600)
+        };
+        save(&table)?;
+        // A stored rule alone cannot activate Caddy, Traefik or a disabled Dashboard.
+        let never = async |_: &BTreeMap<String, Route>| panic!("must not inspect or start a proxy");
+        prepare_dashboard_switch(root, true, never).await?;
+        fs::write(root.join("gateway"), "traefik")?;
+        prepare_dashboard_switch(root, true, never).await?;
+        fs::write(root.join("traefik-dashboard"), "1")?;
+        for case in ["off", "external", "stale"] {
+            let mut changed = table.clone();
+            match case {
+                "off" => changed.get_mut(&alias.instance).unwrap().enabled = false,
+                "external" => changed.get_mut("panel.example.org").unwrap().external = true,
+                _ => {
+                    changed.remove("panel.example.org");
+                }
+            }
+            save(&changed)?;
+            prepare_dashboard_switch(root, true, never).await?;
+            assert!(!marker.exists());
+        }
+        save(&table)?;
+        let stopped = async |_: &BTreeMap<String, Route>| Ok(false);
+        prepare_dashboard_switch(root, false, stopped).await?;
+        let denied = prepare_dashboard_switch(root, true, stopped)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::problem::detail(&denied).key, DASHBOARD_ROLLBACK.0);
+        assert!(!marker.exists());
+        fs::write(&marker, b"1")?;
+        prepare_dashboard_switch(root, false, never).await?;
+        assert_eq!(fs::read(&marker)?, b"1");
+        assert!(dashboard_rollback(root).is_err());
+        fs::remove_file(&marker)?;
+        let running = async |_: &BTreeMap<String, Route>| Ok(true);
+        for rollback in [false, true] {
+            let hold = crate::runtime::lock(root)?;
+            prepare_dashboard_switch(root, rollback, running).await?;
+            assert_eq!(fs::read(&marker)?, DASHBOARD_MARKER);
+            assert!(refresh(root).await.is_err());
+            assert_eq!(fs::read(&marker)?, DASHBOARD_MARKER);
+            assert_eq!(list(root)?, table);
+            drop(hold);
+            fs::remove_file(&marker)?;
+        }
+        // A later withdrawal supersedes the request to reconcile this rule.
+        mark_dashboard(root)?;
+        table.remove(&alias.instance);
+        save(&table)?;
+        refresh(root).await?;
+        assert!(!marker.exists());
+        assert_eq!(list(root)?, table);
+        dashboard_switch(root, true).await?;
+        assert!(!marker.exists());
+        Ok(())
+    }
     #[test]
     fn public_network_diagnostic_for_missing_proxy_name() -> Result<()> {
         let home = tempfile::tempdir()?;

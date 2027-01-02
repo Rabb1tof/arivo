@@ -6,7 +6,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 const installed = '2.0.0',
   next = '2.1.0-rc.3',
   old = '1.8.4';
-const panelBuild = '0.20.0-rc.2';
+const panelBuild = '0.20.0-rc.3';
 const polishFallback =
   'Brak zweryfikowanego tłumaczenia tej wersji. Wyświetlamy opis w języku angielskim.';
 const text = {

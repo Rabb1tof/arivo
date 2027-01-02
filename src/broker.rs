@@ -142,6 +142,11 @@ pub enum Task {
         fingerprint: String,
     },
     SystemUnits,
+    // Available only after a full SystemUnits reply advertised support.
+    // A client cannot supply arbitrary unit names or systemctl arguments.
+    SystemStates {
+        apps: Vec<String>,
+    },
     BootSources {
         names: Vec<String>,
     },
@@ -411,7 +416,7 @@ impl Client {
     pub fn enabled(&self) -> bool {
         self.0.is_some()
     }
-    pub async fn open(&self, task: Task) -> Result<(Value, UnixStream)> {
+    async fn response(&self, task: Task) -> Result<(Value, UnixStream)> {
         let path = self.0.as_ref().ok_or(Msg("server.broker.install"))?;
         let mut sock = UnixStream::connect(path)
             .await
@@ -429,7 +434,7 @@ impl Client {
             900
         };
         let received = read_reply(&mut sock, Duration::from_secs(idle)).await;
-        let mut reply = if mutation {
+        let reply = if mutation {
             received.context(MissingMutationReply)?
         } else {
             received?
@@ -463,7 +468,20 @@ impl Client {
             !mutation || reply.get("data").is_some(),
             MissingMutationReply
         );
+        Ok((reply, sock))
+    }
+    pub async fn open(&self, task: Task) -> Result<(Value, UnixStream)> {
+        let (mut reply, sock) = self.response(task).await?;
         Ok((reply["data"].take(), sock))
+    }
+    pub(crate) async fn system_units(&self) -> Result<(Value, bool, Value, bool)> {
+        let (mut reply, _) = self.response(Task::SystemUnits).await?;
+        Ok((
+            reply["data"].take(),
+            reply["system_states"] == true,
+            reply["systemd_routes"].take(),
+            reply["reconcile_routes"] == true,
+        ))
     }
     pub async fn run(&self, task: Task) -> Result<Value> {
         Ok(self.open(task).await?.0)
@@ -561,6 +579,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             | Task::DependencyUpdate { .. }
             | Task::Packages { .. }
     );
+    let system_units = matches!(task, Task::SystemUnits);
     let work = execute(task, root);
     tokio::pin!(work);
     // Each subprocess has its own deadline. Several valid sequential builds
@@ -576,6 +595,13 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         }
     };
     let reply = match result {
+        // Older clients read only data. Older executors never receive an
+        // unfamiliar operation unless replaced between these two reads.
+        Ok(data) if system_units => {
+            let (units, refresh) = crate::services::route_hints(root, crate::local_policy::public);
+            json!({"data":data, "system_states":true,
+                "systemd_routes":units, "reconcile_routes":refresh})
+        }
         Ok(data) => json!({"data":data}),
         Err(e) if e.is::<MissingMutationReply>() => {
             json!({"unknown":true,"error":MissingMutationReply.to_string()})
@@ -962,6 +988,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             destination,
         } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
+        Task::SystemStates { apps } => crate::services::host_states(apps).await,
         Task::BootSources { names } => crate::startup::mechanisms(names).await,
         Task::SelectedCleanup {
             rules,
@@ -1011,13 +1038,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Routes => crate::routes::routes(root),
         Task::HasCustomRoutes => Ok(json!(
             root.join(crate::routes::REFRESH).try_exists()?
-                || crate::routes::list(root)?.iter().any(|(key, route)| {
-                    route
-                        .editor
-                        .as_deref()
-                        .is_some_and(|rule| rule.spec.enabled)
-                        || crate::bindings::custom(route) && key == &route.host
-                })
+                || crate::services::has_retained_routes(&crate::routes::list(root)?)
         )),
         Task::RetryHttps { domain } => crate::routes::retry_https(root, &domain).await,
         Task::RefreshRoutes => crate::routes::refresh(root).await,

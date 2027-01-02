@@ -27,6 +27,7 @@ async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixLi
         notify: Default::default(),
         connections: Arc::new(Semaphore::new(1)),
         assets: Default::default(),
+        dashboards: Default::default(),
         streams: Arc::new(Semaphore::new(1)),
         transition: tokio::sync::watch::channel(None).0,
         control: Default::default(),
@@ -1200,7 +1201,9 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
     let updates = db.events(Some("update".into()), 20).await?;
     assert_eq!(updates.len(), 3);
     assert!(updates.iter().all(|u| u["target"] == "local"));
-    db.run(|db| {
+    let seen2 = crate::util::utc_stamp(updates[1]["ts"].as_i64().unwrap()).english();
+    let seen3 = crate::util::utc_stamp(updates[0]["ts"].as_i64().unwrap()).english();
+    db.run(move |db| {
         let mut query =
             db.prepare("SELECT channel,message FROM deliveries WHERE state='waiting' ORDER BY id")?;
         let rows = query
@@ -1211,15 +1214,15 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
             [
                 (
                     "mail".into(),
-                    "Template catalog Label 2 available · 1 change\nbox · Catalog revision 2\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
+                    format!("Template catalog Label 2 available · 1 change\nbox · Catalog revision 2\nDetected  {seen2}\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.")
                 ),
                 (
                     "mail".into(),
-                    "Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
+                    format!("Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nDetected  {seen3}\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.")
                 ),
                 (
                     "webhook".into(),
-                    "Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
+                    format!("Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nDetected  {seen3}\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.")
                 )
             ]
         );

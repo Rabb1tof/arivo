@@ -8,7 +8,13 @@ pub(super) async fn picture(
     server: &str,
     page: &str,
     hours: u16,
+    zone: &str,
 ) -> Option<Vec<u8>> {
+    let zone = if zone.is_empty() {
+        None
+    } else {
+        Some(jiff::tz::TimeZone::get(zone).ok()?)
+    };
     tokio::time::timeout(Duration::from_secs(2), async {
         let snapshot = if server == "local" {
             node.metrics.latest.borrow().clone()
@@ -23,9 +29,15 @@ pub(super) async fn picture(
                 .context(crate::language::Msg("server.ops.agent_data"))?
         };
         if page == "/start" {
-            return tokio::task::spawn_blocking(move || crate::chart::cover(&snapshot, now()))
-                .await?;
+            return tokio::task::spawn_blocking(move || {
+                crate::chart::cover(&snapshot, now(), zone.as_ref())
+            })
+            .await?;
         }
+        ensure!(
+            snapshot.ts > 0 && snapshot.ts.abs_diff(now()) < 60,
+            Msg("server.delivery.snapshot")
+        );
         let range = i64::from(hours) * 3600;
         let points = if server == "local" {
             node.metrics.history("host", range).await?
@@ -35,15 +47,32 @@ pub(super) async fn picture(
                 .await?;
             serde_json::from_value(points)?
         };
+        let current = now();
+        // The last completed minute (ten minutes for a week) can start
+        // almost two buckets ago. Older history is not a current chart.
+        ensure!(
+            points.iter().any(|point| {
+                point.ts <= current
+                    && point.ts.abs_diff(current) <= (2 * point.step.clamp(60, 600)) as u64
+            }),
+            Msg("server.delivery.empty")
+        );
         let page = page.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::chart::render(&points, &snapshot.host, &page, now(), hours)
+            crate::chart::render(&points, &snapshot.host, &page, now(), hours, zone.as_ref())
         })
         .await?
     })
     .await
     .ok()?
     .ok()
+}
+
+// Older summaries and cleanup reports share the same routing metadata.
+// Without a measured instant only the welcome cover, which has its own
+// freshness indicator, is eligible for a new image or Telegram menu reuse.
+pub(super) fn can_illustrate(page: &str, chart_at: Option<i64>) -> bool {
+    chart_at.map_or(page == "/start", |at| at > 0 && at.abs_diff(now()) < 60)
 }
 
 // Freeze the first rendered bytes (or the absence of an image) before
@@ -55,7 +84,7 @@ pub(super) async fn delivery_picture(
     server: &str,
     page: &str,
     hours: u16,
-    language: Language,
+    (language, wording): (Language, &locales::Wording),
 ) -> Result<Option<Vec<u8>>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let key = format!("delivery-image:{id}");
@@ -67,12 +96,20 @@ pub(super) async fn delivery_picture(
             Ok(Some(STANDARD.decode(raw)?))
         };
     }
-    let png = picture(node, fleet, server, page, hours)
-        .await
-        .and_then(|mut data| {
-            crate::chart::describe(&mut data, language.tag(), &legend(language, page)).ok()?;
-            (data.len() <= 64 * 1024).then_some(data)
-        });
+    // A queued report may be hours old. Never attach a fresh chart to an
+    // older reading. Retries reuse their original cached result above.
+    let zone = &wording.timezone;
+    let png = if !can_illustrate(page, wording.chart_at) {
+        None
+    } else {
+        picture(node, fleet, server, page, hours, zone)
+            .await
+            .and_then(|mut data| {
+                crate::chart::describe(&mut data, language.tag(), &legend(language, page, zone))
+                    .ok()?;
+                (data.len() <= 64 * 1024).then_some(data)
+            })
+    };
     let encoded = png
         .as_ref()
         .map(|bytes| STANDARD.encode(bytes))
@@ -93,7 +130,7 @@ pub(super) async fn report_picture(
     fleet: &crate::fleet::Fleet,
     id: i64,
     hours: u16,
-    language: Language,
+    wording: &locales::Wording,
 ) -> Result<Option<Vec<u8>>> {
     let Some((server, cover)) = node
         .db
@@ -109,7 +146,7 @@ pub(super) async fn report_picture(
         &server,
         if cover { "/start" } else { "/status" },
         hours,
-        language,
+        (crate::language::resolve("discord", &wording.tag), wording),
     )
     .await
 }

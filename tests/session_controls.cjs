@@ -150,10 +150,10 @@ module.exports = async function sessionControls(browser) {
             page.waitForRequest(status),
             action('sign-out').click(),
           ]);
-          assert.equal(request.headers()['x-arivo-language'], 'en');
+          assert.equal(request.headers()['x-arivo-language'], 'ru');
           assert.equal(await by('#view #deploy-form').count(), 0);
-          assert.equal(await by('#view [role=status]').innerText(), 'Connecting to Arivo…');
-          assert.equal(await by('html').getAttribute('lang'), 'en');
+          assert.equal(await by('#view [role=status]').innerText(), 'Подключение к Arivo…');
+          assert.equal(await by('html').getAttribute('lang'), 'ru');
           assert.equal(await by('#side > *,#head > *,#modal[open],#modal > *').count(), 0);
         } finally {
           resume();

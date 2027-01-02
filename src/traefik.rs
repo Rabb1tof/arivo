@@ -45,6 +45,8 @@ pub const DYNAMIC: &str = "/etc/arivo-traefik/active/rules/routes.yml";
 type Routes = BTreeMap<String, Route>;
 pub(crate) const API_PORT: u16 = 28732;
 const SERVICE: &str = "arivo-traefik.service";
+pub(crate) const DASHBOARD_REFRESH: crate::language::Msg =
+    crate::language::Msg("server.dashboard.refresh");
 
 // The router name is recorded in the request log. An ordinal can be reused
 // by another project after any insertion, deletion or reordering of routes.
@@ -425,12 +427,7 @@ pub async fn resume() -> Result<()> {
     verify().await
 }
 
-pub async fn retry() -> Result<()> {
-    // Changing only the API router gives the resolver a fresh provider event
-    // without replacing its ACME store or restarting open connections.
-    verify().await?;
-    let before = fs::read(DYNAMIC)?;
-    let mut next: Value = serde_json::from_slice(&before)?;
+fn advance_generation(next: &mut Value) -> Result<()> {
     let routers = next["http"]["routers"]
         .as_object_mut()
         .ok_or(crate::language::Msg("server.gateway.traefik_routes"))?;
@@ -443,6 +440,16 @@ pub async fn retry() -> Result<()> {
         .remove(&name)
         .ok_or(crate::language::Msg("server.gateway.probe_rule"))?;
     routers.insert(format!("control-{}", uuid::Uuid::new_v4().simple()), rule);
+    Ok(())
+}
+
+pub async fn retry() -> Result<()> {
+    // Changing only the API router gives the resolver a fresh provider event
+    // without replacing its ACME store or restarting open connections.
+    verify().await?;
+    let before = fs::read(DYNAMIC)?;
+    let mut next: Value = serde_json::from_slice(&before)?;
+    advance_generation(&mut next)?;
     write_atomic(Path::new(DYNAMIC), serde_json::to_vec(&next)?, 0o444)?;
     if let Err(error) = verify().await {
         write_atomic(Path::new(DYNAMIC), before, 0o444)?;
@@ -450,6 +457,108 @@ pub async fn retry() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+// The rc.2 installer and updater know nothing about the new host routes.
+// Compare the saved provider only with a live local Dashboard binding.
+// This path never provisions a binary, enables a unit or restarts Traefik.
+fn dashboard_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(crate::routes::trusted_file(path)?, DASHBOARD_REFRESH);
+    crate::runtime::read_limited(path, 16 * 1024 * 1024)
+}
+
+fn dashboard_patch(
+    all: &Routes,
+    before: &[u8],
+    token: &Path,
+    bridge: SocketAddr,
+) -> Result<Option<Vec<u8>>> {
+    crate::node_routes::validate(all)?;
+    ensure!(crate::routes::trusted_file(token)?, DASHBOARD_REFRESH);
+    let secret = String::from_utf8(crate::runtime::read_limited(token, 43)?)?;
+    ensure!(
+        secret.len() == 43
+            && secret
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        DASHBOARD_REFRESH
+    );
+    let mut next: Value = serde_json::from_slice(before)?;
+    if !Config::upgrade_dashboard(all, &mut next, bridge, &secret)? {
+        return Ok(None);
+    }
+    advance_generation(&mut next)?;
+    let candidate = serde_json::to_vec(&next)?;
+    ensure!(candidate.len() <= 16 * 1024 * 1024, DASHBOARD_REFRESH);
+    Ok(Some(candidate))
+}
+
+pub(crate) fn dashboard_active(root: &Path, all: &Routes) -> Result<bool> {
+    Ok(all
+        .values()
+        .any(|r| crate::dashboard::Site::active(all, r).is_some())
+        && !root.join("kept-apps").try_exists()?
+        && crate::gateway::engine(root)? == crate::gateway::Engine::Traefik
+        && crate::dashboard::enabled(root)?
+        && crate::gateway::running(crate::gateway::Engine::Traefik))
+}
+
+pub(crate) fn dashboard_pending(root: &Path, all: &Routes) -> Result<bool> {
+    if !dashboard_active(root, all)? {
+        return Ok(false);
+    }
+    let inspect = || -> Result<bool> {
+        let before = dashboard_file(Path::new(DYNAMIC))?;
+        Ok(dashboard_patch(
+            all,
+            &before,
+            Path::new(TOKEN),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bridge::PORT)),
+        )?
+        .is_some())
+    };
+    inspect().map_err(|_| DASHBOARD_REFRESH.into())
+}
+
+async fn publish_dashboard(
+    file: &Path,
+    before: &[u8],
+    candidate: &[u8],
+    check: impl AsyncFn() -> Result<()>,
+) -> Result<()> {
+    check().await?;
+    ensure!(dashboard_file(file)? == before, DASHBOARD_REFRESH);
+    write_atomic(file, candidate, 0o444)?;
+    if let Err(failure) = check().await {
+        // Never restore over a competing edit. Keep the durable discovery
+        // marker until the provider and saved file agree again.
+        ensure!(dashboard_file(file)? == candidate, DASHBOARD_REFRESH);
+        write_atomic(file, before, 0o444)?;
+        check()
+            .await
+            .map_err(|_| crate::language::Msg("server.gateway.recovery_error"))?;
+        return Err(failure);
+    }
+    ensure!(dashboard_file(file)? == candidate, DASHBOARD_REFRESH);
+    Ok(())
+}
+
+pub(crate) async fn refresh_dashboard(root: &Path, all: &Routes) -> Result<()> {
+    if !dashboard_active(root, all)? {
+        return Ok(());
+    }
+    let file = Path::new(DYNAMIC);
+    let before = dashboard_file(file)?;
+    let Some(next) = dashboard_patch(
+        all,
+        &before,
+        Path::new(TOKEN),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, bridge::PORT)),
+    )?
+    else {
+        return verify().await;
+    };
+    publish_dashboard(file, &before, &next, verify).await
 }
 
 /// A separate, time-limited unprivileged process. No ACME provider, network
@@ -502,6 +611,97 @@ pub async fn candidate(root: &Path, all: &Routes, certs: &Certificates) -> Resul
 struct Snapshot {
     startup: Option<Vec<u8>>,
     rules: Option<Vec<u8>>,
+}
+
+// Only the two generated provider documents belong in the short-lived,
+// root-only first-start journal. The paths, ACME store and keys are fixed
+// outside the journal. Never overwrite another writer's configuration.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBackup {
+    startup: Option<String>,
+    rules: Option<String>,
+    next_startup: String,
+    next_rules: String,
+    guarded: bool,
+    autostart: bool,
+}
+
+impl StartBackup {
+    fn encode(
+        old: &Snapshot,
+        startup: &[u8],
+        rules: &[u8],
+        guarded: bool,
+        autostart: bool,
+    ) -> Result<Vec<u8>> {
+        let document = |bytes: &Option<Vec<u8>>| -> Result<Option<String>> {
+            Ok(bytes
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()?
+                .map(str::to_owned))
+        };
+        Ok(serde_json::to_vec(&Self {
+            startup: document(&old.startup)?,
+            rules: document(&old.rules)?,
+            next_startup: digest(startup),
+            next_rules: digest(rules),
+            guarded,
+            autostart,
+        })?)
+    }
+
+    fn check(&self, startup: &Path, rules: &Path) -> Result<()> {
+        for (path, old, next) in [
+            (startup, &self.startup, &self.next_startup),
+            (rules, &self.rules, &self.next_rules),
+        ] {
+            if crate::routes::trusted_file(path)? {
+                let current = crate::runtime::read_limited(path, 32 * 1024 * 1024)?;
+                ensure!(
+                    Some(current.as_slice()) == old.as_deref().map(str::as_bytes)
+                        || digest(&current) == *next,
+                    crate::routes::START_PENDING
+                );
+            } else {
+                ensure!(old.is_none(), crate::routes::START_PENDING);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(self, startup: &Path, rules: &Path) -> Result<()> {
+        self.check(startup, rules)?;
+        Snapshot {
+            startup: self.startup.map(String::into_bytes),
+            rules: self.rules.map(String::into_bytes),
+        }
+        .restore(startup, rules)
+    }
+}
+
+pub(crate) async fn restore_start(root: &Path) -> Result<()> {
+    let backup: StartBackup = serde_json::from_slice(&crate::routes::start_backup(root)?)
+        .map_err(|e| crate::routes::START_PENDING.because(e))?;
+    let startup = Path::new(FILE);
+    let rules = Path::new(DYNAMIC);
+    ensure!(owned_unit(), crate::routes::START_PENDING);
+    system::inspect().await?;
+    // Cancel a queued restart as well as a running candidate. An enabled
+    // unit that was manually stopped must retain its boot policy.
+    stop_writer(root, !backup.autostart).await?;
+    systemctl(&["stop", "arivo-bridge.socket", "arivo-bridge.service"]).await?;
+    ensure!(
+        !system::inspect().await? && system::autostart().await? == backup.autostart,
+        crate::routes::START_PENDING
+    );
+    system::preflight()?;
+    backup.check(startup, rules)?;
+    if guard_installed()? != backup.guarded {
+        system::set_guard(backup.guarded).await?;
+    }
+    backup.restore(startup, rules)
 }
 
 impl Snapshot {
@@ -564,11 +764,22 @@ impl Snapshot {
     }
 }
 
-pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()> {
+pub async fn apply(
+    root: &Path,
+    all: &Routes,
+    certs: &Certificates,
+    reviewed_running: Option<bool>,
+) -> Result<()> {
     if !all.values().any(|r| r.enabled && !r.external) {
         return stop(root).await;
     }
     let running = system::inspect().await?;
+    if let Some(expected) = reviewed_running {
+        ensure!(
+            running == expected,
+            crate::language::Msg("server.gateway.rules_services")
+        );
+    }
     if !running {
         check_private_ports().await?;
     }
@@ -619,12 +830,36 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         !guard::limit(&mut config.rules, root).await?,
         crate::language::Msg("server.route_guard.service")
     );
-    system::install_units(protect).await?;
+    // A reviewed edit can still be refused by the state or journal check.
+    // Change the guard only inside the recoverable publication below.
+    let add_guard = reviewed_running.is_some() && protect && !previous_guard;
+    system::install_units(protect && !add_guard).await?;
     let startup = serde_json::to_vec(&config.startup)?;
     let rules = serde_json::to_vec(&config.rules)?;
     let changed = previous.startup.as_ref() != Some(&startup);
     let restart = running && changed && !previous.only_throttle_changed(&config.startup);
+    if let Some(expected) = reviewed_running {
+        let backup = if running {
+            None
+        } else {
+            Some(StartBackup::encode(
+                &previous,
+                &startup,
+                &rules,
+                previous_guard,
+                system::autostart().await?,
+            )?)
+        };
+        ensure!(
+            previous.startup == prior(FILE)? && previous.rules == prior(DYNAMIC)?,
+            crate::language::Msg("server.gateway.rules_services")
+        );
+        crate::routes::begin_edit(root, all, expected, system::inspect().await?, backup)?;
+    }
     let result = async {
+        if add_guard {
+            system::set_guard(true).await?;
+        }
         if restart {
             stop_writer(root, false).await?;
         }
@@ -671,6 +906,10 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     .await;
     if let Err(error) = result {
         let restored: Result<()> = async {
+            if reviewed_running == Some(false) {
+                restore_start(root).await?;
+                return crate::routes::finish_restored_start(root);
+            }
             if !running {
                 stop_units(root).await?;
             } else if restart {

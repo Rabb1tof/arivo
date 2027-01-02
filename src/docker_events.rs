@@ -327,6 +327,7 @@ pub(crate) async fn observe(
     node: &crate::node::Node,
     complete: bool,
     replaced: Vec<(String, String, String)>,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
     let cursor = node.db.load::<Cursor>(CURSOR).await?;
     let current = now();
@@ -355,8 +356,13 @@ pub(crate) async fn observe(
     let since = cursor
         .map_or(current - 120, |c| c.checked - 1)
         .clamp(current - 3600, current);
-    let response = if complete {
-        node.broker.run(Task::DockerEvents { since }).await.ok()
+    // Bound the read, including the IPC handshake. Once ingestion starts,
+    // let the database transaction and its revision finish together.
+    let response = if complete && tokio::time::Instant::now() < deadline {
+        tokio::time::timeout_at(deadline, node.broker.run(Task::DockerEvents { since }))
+            .await
+            .ok()
+            .and_then(Result::ok)
     } else {
         None
     };

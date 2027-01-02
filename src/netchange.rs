@@ -225,6 +225,11 @@ pub(crate) fn present(action: &str, data: &mut Value) {
         }
     }
     for name in ["warnings", "affected", "overlap", "conflicts", "blockers"] {
+        // Route plans carry exact addresses here. Firewall plans use the
+        // same field name for descriptions that do need localization.
+        if action == "traefik-plan" && name == "affected" {
+            continue;
+        }
         let Some(items) = data[name].as_array() else {
             continue;
         };

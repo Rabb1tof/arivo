@@ -2,6 +2,270 @@
 //! styles are generated from the same short headings and label/value rows.
 use super::*;
 
+// Choose the display zone once for a whole delivery, including a delayed
+// batch. Every offset is resolved at the event instant, not at send time.
+pub(crate) struct DisplayClock(Option<jiff::tz::TimeZone>);
+
+impl DisplayClock {
+    pub(crate) fn new(zone: &str) -> Self {
+        Self(match zone {
+            "" => None,
+            _ => jiff::tz::TimeZone::get(zone).ok(),
+        })
+    }
+
+    pub(crate) fn at(&self, at: i64) -> Text {
+        let Some(zone) = self
+            .0
+            .as_ref()
+            .filter(|zone| zone.iana_name() != Some("UTC"))
+        else {
+            return crate::util::utc_stamp(at);
+        };
+        let Ok(at) = jiff::Timestamp::from_second(at) else {
+            return Msg("server.report.time_unknown").into();
+        };
+        let t = at.to_zoned(zone.clone());
+        Text {
+            key: "server.report.zoned",
+            args: json!({"year":format!("{:04}",t.year()),"month":format!("{:02}",t.month()),
+                "day":format!("{:02}",t.day()),"clock":format!("{:02}:{:02}:{:02}",t.hour(),t.minute(),t.second()),
+                "zone":zone.iana_name().unwrap_or("UTC"),"offset":t.strftime("%:z").to_string()}),
+        }
+    }
+
+    fn report_time(&self, ts: i64) -> Text {
+        if self.0.is_some() {
+            self.at(ts)
+        } else {
+            clock_label(ts)
+        }
+    }
+
+    // Keep stale and missing readings distinguishable when localizing a
+    // stored observation. A missing measurement has no time to convert.
+    pub(super) fn reading(&self, message: &Text, ts: i64) -> Text {
+        let mut line = message.clone();
+        if self.0.is_some()
+            && ts > 0
+            && let Some(time) = line.args.get_mut("time")
+        {
+            if time["key"] == "server.report.stale" {
+                time["args"]["time"] = json!(self.at(ts));
+            } else if time["key"] == "server.report.time" {
+                *time = json!(self.at(ts));
+            }
+        }
+        line
+    }
+}
+
+// Keep audit records independent of the delivery layout. Capture the source
+// time once so each recipient sees the same observation in their own zone.
+#[derive(Clone, Copy)]
+pub(crate) enum ReportKind {
+    Summary,
+    Traffic,
+    Load(u16),
+    Agent,
+    Probe,
+    Disks,
+    Cleanup,
+    Backup,
+    Rule,
+    Care,
+}
+
+pub(crate) struct Report {
+    pub(super) kind: ReportKind,
+    pub(super) at: i64,
+    pub(super) lines: Vec<Text>,
+    pub(super) local: String,
+}
+
+impl ReportKind {
+    pub(crate) fn at(self, at: i64, line: Text) -> Scheduled {
+        self.on_host(at, line, "")
+    }
+
+    pub(crate) fn on_host(self, at: i64, line: Text, host: &str) -> Scheduled {
+        Scheduled::Report(Report {
+            kind: self,
+            at,
+            lines: vec![line],
+            local: host.to_owned(),
+        })
+    }
+
+    pub(crate) fn task(self, node: &Node, lines: Vec<Text>) -> Scheduled {
+        Scheduled::Report(Report {
+            kind: self,
+            at: now(),
+            lines,
+            local: node.metrics.latest.borrow().host.name.clone(),
+        })
+    }
+}
+
+fn server_name(db: &rusqlite::Connection, node: &str, local: &str) -> String {
+    // Resolve only the destination's routed target. In particular, never
+    // look up the name of a different probe observer or a sibling server.
+    let name = if node == "local" {
+        local.to_owned()
+    } else {
+        db.query_row(
+            "SELECT json_extract(v,'$.name') FROM kv WHERE k=?1",
+            [format!("device:{node}")],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_default()
+    };
+    if name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
+        node.to_owned()
+    } else {
+        name
+    }
+}
+
+impl Report {
+    pub(super) fn render(
+        &self,
+        language: Language,
+        clock: &DisplayClock,
+        db: &rusqlite::Connection,
+        node: &str,
+    ) -> String {
+        use ReportKind::*;
+        let Some(first) = self.lines.first() else {
+            return String::new();
+        };
+        let label = |key| language.format(key, &json!({}));
+        let value = |key, text: &str| language.format(key, &json!({"value":text}));
+        let time = || value("delivery.when", &clock.at(self.at).render(language));
+        let server = || server_name(db, node, &self.local);
+        let details = || {
+            self.lines
+                .iter()
+                .map(|line| line.render(language))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut lines = Vec::new();
+        let step = match self.kind {
+            Summary | Traffic | Load(_) => {
+                lines.push(clock.reading(first, self.at).render(language));
+                match self.kind {
+                    Summary if first.args["time"]["key"] != "server.report.time" => {
+                        "delivery.review_stale"
+                    }
+                    Summary => "delivery.review_summary",
+                    Load(minutes) if first.key == "server.report.alarm" => {
+                        lines.push(
+                            language.format("delivery.load_window", &json!({"minutes":minutes})),
+                        );
+                        "delivery.review_load"
+                    }
+                    Load(_) => "delivery.review_recovery",
+                    _ => "delivery.review_traffic",
+                }
+            }
+            Agent => {
+                lines.extend([first.render(language), time()]);
+                if first.key == "delivery.offline" {
+                    "delivery.review_agent"
+                } else {
+                    "delivery.review_agent_up"
+                }
+            }
+            Probe => {
+                // The audit identifies both endpoints. A destination that
+                // monitors the target does not gain access to the observer.
+                let failed = first.key == "server.availability.down";
+                let title = if failed {
+                    "delivery.unreachable"
+                } else {
+                    "delivery.restored"
+                };
+                lines.extend([
+                    language.format(title, &json!({"site":first.args["site"]})),
+                    value("delivery.server", &server()),
+                    time(),
+                ]);
+                if failed {
+                    if let Some(reason) = Text::from_server(&first.args["reason"]) {
+                        lines.push(reason.render(language));
+                    }
+                    "delivery.review_probe"
+                } else {
+                    lines.push(if let Some(seconds) = first.args.get("seconds") {
+                        language.format("delivery.downtime", &json!({"seconds":seconds}))
+                    } else {
+                        label("delivery.downtime_unknown")
+                    });
+                    "delivery.review_probe_up"
+                }
+            }
+            Disks | Cleanup => {
+                let (title, hint) = if matches!(self.kind, Disks) {
+                    ("delivery.disk_scan", "delivery.review_disks")
+                } else {
+                    ("delivery.cleanup", "delivery.review_cleanup")
+                };
+                lines.extend([
+                    label(title),
+                    value("delivery.server", &server()),
+                    time(),
+                    String::new(),
+                    details(),
+                ]);
+                hint
+            }
+            Backup => {
+                let title = match first.key {
+                    "server.scheduled_run.skipped" => "delivery.backup_skipped",
+                    "server.scheduled_run.unknown" => "delivery.backup_unknown",
+                    _ => "delivery.backup_failed",
+                };
+                lines.extend([
+                    label(title),
+                    value("delivery.server", &server()),
+                    value("delivery.instance", field(&first.args, "instance")),
+                    time(),
+                    String::new(),
+                ]);
+                let reason = Text::from_server(&first.args["message"]);
+                lines.push(reason.map_or_else(details, |text| text.render(language)));
+                "delivery.review_backup"
+            }
+            Rule => {
+                // Update inventories already carry versions, server and a
+                // dedicated next step. Retain the complete original evidence.
+                if first.key != "server.trigger.event" && first.key != "server.trigger.unknown" {
+                    return format!("{}\n{}", details(), time());
+                }
+                lines.extend([
+                    value("delivery.rule", field(&first.args, "name")),
+                    value("delivery.server", &server()),
+                    time(),
+                    String::new(),
+                ]);
+                if let Some(condition) = Text::from_server(&first.args["condition"]) {
+                    lines.push(condition.render(language));
+                }
+                let result = Text::from_server(&first.args["message"]);
+                lines.push(result.map_or_else(details, |text| text.render(language)));
+                "delivery.review_rule"
+            }
+            Care => {
+                lines.extend([label("delivery.care"), time(), String::new(), details()]);
+                "delivery.review_care"
+            }
+        };
+        lines.extend([String::new(), label(step)]);
+        lines.join("\n")
+    }
+}
+
 pub(super) fn clock_label(ts: i64) -> Text {
     let Some(t) = crate::util::moscow_time(ts) else {
         return Msg("server.report.time_unknown").into();
@@ -14,25 +278,30 @@ pub(super) fn clock_label(ts: i64) -> Text {
     }
 }
 
-fn reading_time(s: &Snapshot) -> Text {
+fn reading_time(s: &Snapshot, clock: &DisplayClock) -> Text {
     if s.ts == 0 {
         Msg("server.report.missing").into()
     } else if now().saturating_sub(s.ts) >= 60 {
         Text {
             key: "server.report.stale",
-            args: json!({"time":clock_label(s.ts)}),
+            args: json!({"time":clock.report_time(s.ts)}),
         }
     } else {
-        clock_label(s.ts)
+        clock.report_time(s.ts)
     }
 }
 
-pub(super) fn header(language: Language, s: &Snapshot, title: &str) -> String {
+pub(super) fn header(
+    language: Language,
+    s: &Snapshot,
+    title: &str,
+    clock: &DisplayClock,
+) -> String {
     let title = language.format(title, &json!({}));
     format!(
         "{title}\n{} · {}",
         s.host.name,
-        reading_time(s).render(language)
+        reading_time(s, clock).render(language)
     )
 }
 
@@ -77,7 +346,15 @@ pub(super) use crate::util::size_text;
 
 pub(super) fn server_summary(s: &Snapshot, name: &str) -> Text {
     if s.ts == 0 {
-        return Msg("server.report.first").into();
+        let waiting = Msg("server.report.first").presentation();
+        return if name.trim().is_empty() {
+            waiting
+        } else {
+            Text {
+                key: "server.detail.node",
+                args: json!({"node":name,"message":waiting}),
+            }
+        };
     }
     let title = if now().saturating_sub(s.ts) >= 60 {
         Msg("server.report.summary")
@@ -98,7 +375,7 @@ pub(super) fn server_summary(s: &Snapshot, name: &str) -> Text {
     };
     Text {
         key: "server.report.status",
-        args: json!({"title":title.presentation(),"server":name,"time":reading_time(s),
+        args: json!({"title":title.presentation(),"server":name,"time":reading_time(s,&DisplayClock::new("")),
                     "cpu":percent_text(s.usage.cpu),"cores":s.host.cores,
                     "ram":ratio_text(s.usage.ram,s.host.total),"memory":memory,
                     "disk":ratio_text(s.usage.disk,s.host.capacity),"free":free,"uptime":uptime(s.uptime)}),
@@ -107,7 +384,7 @@ pub(super) fn server_summary(s: &Snapshot, name: &str) -> Text {
 
 // Ignore any display strings rendered by the caller or a remote panel.
 // Only known message contracts and approved labels can describe an event.
-pub(super) fn event_for(language: Language, e: &Value) -> String {
+pub(super) fn event_for(language: Language, e: &Value, clock: &DisplayClock) -> String {
     let raw = field(e, "message");
     let presentation = Text::from_server(&e["presentation"]);
     let title = presentation.as_ref().map_or_else(
@@ -125,7 +402,7 @@ pub(super) fn event_for(language: Language, e: &Value) -> String {
         _ => target == "login" || raw.contains(target),
     };
     if !target.is_empty() && !omit_target {
-        lines.push(target.into());
+        lines.push(language.format("delivery.target", &json!({"value":target})));
     }
     let label = |key: &str| {
         let value = field(e, key);
@@ -169,7 +446,7 @@ pub(super) fn event_for(language: Language, e: &Value) -> String {
         }
     }
     if let Some(ts) = e["ts"].as_i64() {
-        lines.push(clock_label(ts).render(language));
+        lines.push(clock.report_time(ts).render(language));
     }
     lines.join("\n")
 }
@@ -247,7 +524,7 @@ fn escape(text: &str) -> String {
 
 // Images have neutral numbered marks. These captions carry every legend
 // in the destination's script without a host font or a network dependency.
-pub(super) fn legend(language: Language, page: &str) -> String {
+pub(super) fn legend(language: Language, page: &str, zone: &str) -> String {
     let metric = match page {
         "/cpu" => "delivery.chart_cpu",
         "/ram" => "delivery.chart_ram",
@@ -257,23 +534,16 @@ pub(super) fn legend(language: Language, page: &str) -> String {
     };
     let mut label = language.format(metric, &json!({}));
     label.push('\n');
-    label.push_str(&language.format("delivery.clock", &json!({})));
+    if zone.is_empty() {
+        label.push_str(&language.format("delivery.clock", &json!({})));
+    } else {
+        label.push_str(&language.format("delivery.zone", &json!({"value":zone})));
+    }
     if page == "/start" {
         label.push('\n');
         label.push_str(&language.format("delivery.freshness", &json!({})));
     }
     label
-}
-
-pub(super) fn append_legend(body: &mut String, language: Language, page: &str) -> bool {
-    let label = legend(language, page);
-    if body.encode_utf16().count() + 2 + label.encode_utf16().count() <= 1024 {
-        body.push_str("\n\n");
-        body.push_str(&label);
-        true
-    } else {
-        false
-    }
 }
 
 pub(super) fn mail_subject(message: &str, fallback: &str) -> String {
@@ -328,7 +598,10 @@ pub(super) fn discord_body(message: &str) -> Option<String> {
     let safe = |s: &str| {
         let mut out = String::new();
         for ch in s.chars() {
-            if "\\*_~|><#[]\x60".contains(ch) {
+            // Escaping a URL fragment breaks the selected server on links
+            // to the sign-in log. It cannot start a Markdown heading.
+            let fragment = ch == '#' && s.starts_with("https://") && out.ends_with('/');
+            if !fragment && "\\*_~|><#[]\x60".contains(ch) {
                 out.push('\\');
             }
             out.push(ch);

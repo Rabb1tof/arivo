@@ -1292,6 +1292,18 @@ async fn prepare(
         .ok_or(Msg("server.receipt.language"))?;
         details["message_language"] = json!(tag);
     }
+    if op.name == "channel-set"
+        && let Some(value) = data["config"].get("timezone")
+    {
+        let zone = crate::notify::parse_zone(value)?;
+        if zone.is_empty() {
+            let default = Msg("server.delivery.default_zone");
+            details["message_timezone"] = json!(default.english());
+            summary_labels.set("message_timezone", default);
+        } else {
+            details["message_timezone"] = json!(zone);
+        }
+    }
     if op.name == "dependency-branch" {
         let query = crate::dependency_edit::review_query(&data)?;
         let review = node_call(s, node, "dependency-branch-plan", query).await?;
@@ -2312,10 +2324,19 @@ fn inbox_events(
         }
         let id = row.get::<_, i64>(0)?;
         rows.push(if summary {json!({"id":id})} else {
+                let meta = crate::store::event_metadata(row, 7)?;
+                // Discard the destination hint as well if the optional
+                // metadata cannot be decoded, just as for malformed JSON.
+                let destination = match row.get_ref(7)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    _ if meta.is_some() => Some(crate::store::event_metadata(row, 6)?
+                        .unwrap_or_else(|| "updates".to_owned())),
+                    _ => Some("updates".to_owned()),
+                };
                 json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
                     "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?,
-                    "destination":row.get::<_,Option<String>>(6)?,
-                    "presentation":crate::store::presentation(row.get(7)?)})
+                    "destination":destination,
+                    "presentation":crate::store::presentation(meta)})
             });
         if rows.len() == 60 {
             break;

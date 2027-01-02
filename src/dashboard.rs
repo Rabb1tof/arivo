@@ -5,18 +5,25 @@ use crate::{
     gateway::{self, Engine},
     language::Msg,
     routes, traefik,
-    util::{digest, field, write_atomic},
+    util::{digest, field, hostname, write_atomic},
 };
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, future::Future, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    future::Future,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+};
 
 mod view;
 
 const DISABLED: Msg = Msg("server.dashboard.disabled");
 pub(crate) const INVALID: Msg = Msg("server.dashboard.read");
+pub(crate) const REFRESHING: Msg = Msg("server.dashboard.refreshing");
 const FLAG: &str = "traefik-dashboard";
 // Review the embedded asset alongside traefik::VERSION. Both supported
 // architectures must serve these exact bytes for the panel to load it.
@@ -26,6 +33,105 @@ const SIZE: usize = 982_272;
 const PART: usize = SIZE / 3;
 const PARTS: usize = SIZE / PART;
 const JSON_LIMIT: usize = 512 * 1024;
+
+// A Dashboard rule has no configurable upstream. Only the exact primary
+// panel record created by routes::panel can supply a loopback destination.
+type Table = BTreeMap<String, routes::Route>;
+
+pub(crate) fn primary(table: &Table, domain: &str) -> Option<SocketAddr> {
+    let panel = table.get(hostname(domain).ok()?)?;
+    let addr = routes::upstream(&panel.target).ok()?;
+    (panel.host == domain
+        && panel.instance == "@panel"
+        && panel.enabled
+        && !panel.external
+        && !panel.tcp
+        && panel.redirect_to.is_none()
+        && panel.editor.is_none()
+        && panel.binding_port.is_none()
+        && panel.paths.is_empty()
+        && addr.ip() == Ipv4Addr::LOCALHOST
+        && panel.target == addr.to_string()
+        && ![traefik::API_PORT, crate::bridge::PORT].contains(&addr.port()))
+    .then_some(addr)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Site {
+    id: String,
+    panel: String,
+    host: String,
+    pub(crate) upstream: SocketAddr,
+}
+
+impl Site {
+    // Both the provider and the executor use this same binding. Validation
+    // of the entire table also excludes shadowing and conflicting rules.
+    pub(crate) fn active(table: &Table, route: &routes::Route) -> Option<Self> {
+        let rule = route.editor.as_deref()?;
+        if rule.spec.kind != crate::node_routes::Kind::Dashboard {
+            return None;
+        }
+        let id = uuid::Uuid::try_parse(&rule.id).ok()?;
+        if !route.enabled
+            || !rule.spec.enabled
+            || rule.node != "local"
+            || id.is_nil()
+            || id.to_string() != rule.id
+            || route.instance != format!("@node:{id}")
+            || route.external
+            || route.tcp
+            || !route.target.is_empty()
+            || route.host != rule.spec.host
+            || rule.panel == route.host
+        {
+            return None;
+        }
+        Some(Self {
+            id: rule.id.clone(),
+            panel: rule.panel.clone(),
+            host: hostname(&route.host).ok()?.to_owned(),
+            upstream: primary(table, &rule.panel)?,
+        })
+    }
+
+    pub(crate) fn destination(&self) -> String {
+        format!(
+            "https://{}/#traefik-dashboard/local/{}",
+            self.panel, self.id
+        )
+    }
+
+    fn resolve(root: &Path, id: &str, panel: &str, expected_host: Option<&str>) -> Result<Self> {
+        ensure!(id.len() == 36 && hostname(panel).is_ok(), INVALID);
+        ensure!(
+            fs::symlink_metadata(root.join("kept-apps"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            DISABLED
+        );
+        let table = routes::list(root)?;
+        crate::node_routes::validate(&table)?;
+        let route = table.get(&format!("@node:{id}")).ok_or(DISABLED)?;
+        let site = Self::active(&table, route).ok_or(DISABLED)?;
+        ensure!(
+            site.id == id
+                && site.panel == panel
+                && expected_host.is_none_or(|host| host == site.host),
+            DISABLED
+        );
+        // Do not turn a missing rule or stale identity into a retry signal.
+        ensure!(routes::refresh_marker(root)?.is_none(), REFRESHING);
+        if expected_host.is_none() {
+            // Only a new launch inspects the provider. A bound read checks
+            // the inexpensive durable identity on both sides of the fetch.
+            ensure!(
+                !traefik::dashboard_pending(root, &table)?,
+                traefik::DASHBOARD_REFRESH
+            );
+        }
+        Ok(site)
+    }
+}
 
 pub(crate) fn enabled(root: &Path) -> Result<bool> {
     let path = root.join(FLAG);
@@ -99,6 +205,7 @@ pub(crate) async fn write<F: Future<Output = Result<Value>>>(
 
 async fn change(root: &Path, data: &Value) -> Result<Value> {
     let req = validate(data)?;
+    routes::guard_start(root)?;
     let old = enabled(root)?;
     ensure!(req.expected == old, Msg("server.gateway.server_changed"));
     let table = routes::list(root)?;
@@ -254,28 +361,82 @@ async fn fetch(client: &reqwest::Client, port: u16, probe: &str, request: Query)
     Ok(safe)
 }
 
-pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
-    ensure!(gateway::engine(root)? == Engine::Traefik, DISABLED);
-    crate::netchange::guard(root)?;
-    if op == "traefik-dashboard-set" {
-        return change(root, data).await;
-    }
-    ensure!(op == "traefik-dashboard" && enabled(root)?, DISABLED);
-    let query: Query = serde_json::from_value(data.clone()).map_err(|e| INVALID.because(e))?;
-    ensure!(traefik::running_verified().await?, INVALID);
-    let result = if matches!(query, Query::Status {}) {
-        json!({"dashboard":true})
-    } else {
-        let probe = fs::read_to_string(traefik::PROBE).map_err(|e| INVALID.because(e))?;
-        ensure!(probe.len() == 43, INVALID);
-        fetch(&traefik::client()?, traefik::API_PORT, &probe, query).await?
-    };
+// Private executor envelope. The public read() decoder accepts neither a
+// site lookup nor a nested binding supplied by a browser. The hub checks the
+// active panel policy and the viewer before dispatching either local form.
+async fn relay(
+    root: &Path,
+    data: &Value,
+    send: impl AsyncFnOnce(Query) -> Result<Value>,
+) -> Result<Value> {
     crate::netchange::guard(root)?;
     ensure!(
         gateway::engine(root)? == Engine::Traefik && enabled(root)?,
         DISABLED
     );
+    let lookup = data["resource"] == "site";
+    let mut request = data.clone();
+    let binding = if lookup {
+        ensure!(data.as_object().is_some_and(|o| o.len() == 3), INVALID);
+        Some(Site::resolve(
+            root,
+            field(data, "id"),
+            field(data, "panel"),
+            None,
+        )?)
+    } else if let Some(site) = request.as_object_mut().ok_or(INVALID)?.remove("site") {
+        ensure!(site.as_object().is_some_and(|o| o.len() == 3), INVALID);
+        Some(Site::resolve(
+            root,
+            field(&site, "id"),
+            field(&site, "panel"),
+            Some(field(&site, "host")),
+        )?)
+    } else {
+        None
+    };
+    let query = if lookup {
+        Query::Status {}
+    } else {
+        serde_json::from_value(request).map_err(|e| INVALID.because(e))?
+    };
+    ensure!(!matches!(query, Query::Script {}), INVALID);
+    let result = send(query).await?;
+    crate::netchange::guard(root)?;
+    ensure!(
+        gateway::engine(root)? == Engine::Traefik && enabled(root)?,
+        DISABLED
+    );
+    if let Some(site) = binding {
+        ensure!(
+            Site::resolve(root, &site.id, &site.panel, Some(&site.host))? == site,
+            DISABLED
+        );
+        if lookup {
+            ensure!(result["dashboard"] == true, DISABLED);
+            return Ok(json!({"host":site.host}));
+        }
+    }
     Ok(result)
+}
+
+pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
+    if op == "traefik-dashboard-set" {
+        ensure!(gateway::engine(root)? == Engine::Traefik, DISABLED);
+        crate::netchange::guard(root)?;
+        return change(root, data).await;
+    }
+    ensure!(op == "traefik-dashboard", DISABLED);
+    relay(root, data, async |query| {
+        ensure!(traefik::running_verified().await?, INVALID);
+        if matches!(query, Query::Status {}) {
+            return Ok(json!({"dashboard":true}));
+        }
+        let probe = fs::read_to_string(traefik::PROBE).map_err(|e| INVALID.because(e))?;
+        ensure!(probe.len() == 43, INVALID);
+        fetch(&traefik::client()?, traefik::API_PORT, &probe, query).await
+    })
+    .await
 }
 
 #[cfg(test)]

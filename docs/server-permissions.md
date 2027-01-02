@@ -102,13 +102,13 @@ Use `settings` without `--profile` to change selected capabilities. A profile re
 | `compose-link` | [Review and link external Compose projects](deploy.md#external-compose-source). Excludes controlling services, reading arbitrary files and starting workloads. |
 | `packages`, `services` | Change system packages and manage services or external containers. |
 | `dpkg-recovery` | [Plan and finish dpkg configuration](system-updates.md#finish-dpkg-configuration), including packages unpacked outside Arivo. Also requires `packages` and separate owner confirmation. |
-| `network`, `firewall` | Publish addresses and manage domains and proxies. Changing UFW rules requires `firewall`. |
+| `network`, `firewall` | `network` covers publishing addresses, domains and proxies. Changing UFW rules or correcting the Fail2ban port requires `firewall`. |
 | `route-targets` | With `network`, let the owner [authorize an individual service port](proxy.md#authorize-an-external-port) for Traefik. This grants no service management. An upgrade preserves the previous list of permissions. |
 | `ssh`, `linux-users` | Temporary SSH access and separate management of Linux accounts. Manage Arivo members in the panel. |
-| `ssh-admin` | [Set up OpenSSH, change settings, manage named keys, diagnose issues and end sessions](ssh.md). Changing rules requires an independent sign-in. |
+| `ssh-admin` | [Configure OpenSSH](ssh.md), [change the SSH port](ssh.md#change-the-ssh-port), manage named keys, diagnose sign-ins and end sessions. Saving settings requires a new independent sign-in. |
 | `ssh-password` | Set or replace a password for a regular user created through Arivo. Also requires `linux-users`. |
 | `ssh-mfa` | SSH second factor. Also requires `ssh-admin`. |
-| `ssh-protection` | Sign-in notifications, diagnostics and management of the supported Fail2ban rule. Installing the package requires `packages`. |
+| `ssh-protection` | SSH sign-in alerts, diagnostics and supported Fail2ban controls. [Correcting the rule port](ssh.md#correct-the-fail2ban-port) also requires `firewall`. Changing it together with SSH requires `ssh-admin` as well. Installing the package requires `packages`. |
 | `ssh-terminal` | Web terminal over a secure connection with explicit Linux sign-in. |
 | `clients` | List, issue and revoke Outline and Headscale client access. |
 | `mount`, `cleanup`, `reboot` | Mount prepared partitions, delete selected files and reboot the machine. |

@@ -6,6 +6,16 @@
 
 <a id="история-версий-arivo"></a>
 
+## v0.20.0-rc.3
+
+- The SSH page compares the listening port, OpenSSH settings and Fail2ban rule. Correct the protection port on its own or opt in during an SSH port change. A new sign-in must confirm the trial within 3 minutes. Keep recovery access and check external firewall rules.
+- Arivo recognizes a single dual-stack override for ssh.socket and mixed-case OpenSSH settings. Unknown rules stay read-only. Updating Arivo alone does not change SSH or Fail2ban.
+- Notifications identify the server, event and next step. SSH alerts include the sign-in method when known. Set a message language and time zone per destination without changing the schedule. Previously queued messages keep their wording.
+- Traefik Dashboard opens on a separate page with your Arivo session. A dedicated domain on the panel server returns you to the Dashboard after sign-in. Access stays read-only and requires proxy access on that server.
+- The browser remembers your display language on the sign-in page and across tabs. Changing it keeps open forms intact and leaves notification preferences alone.
+- Short-lived systemd services no longer trigger repeated scans of all unit files and Docker containers. Arivo keeps checking for changes and refreshes the full inventory periodically.
+- Prerelease for testing. Back up the configuration, database and app data. Update the panel first, then agents and executors. Finish any pending SSH recovery before changing versions. The rollback limits from 0.20.0-rc.1 still apply.
+
 ## v0.20.0-rc.2
 
 - Arivo now reads recent SSH events without scanning historical service names on every poll. This reduces recurring CPU spikes on servers with large journals.

@@ -16,6 +16,7 @@ pub(super) struct Settings {
     pub probe: String,
 }
 
+#[derive(Default)]
 pub(super) struct Config {
     pub startup: Value,
     pub rules: Value,
@@ -75,19 +76,20 @@ impl Config {
                 continue;
             }
             let name = editor.map_or_else(|| format!("r{index}"), |r| format!("route-{}", r.id));
+            let mut dashboard = None;
             if let Some(rule) = editor {
                 if matches!(rule.spec.kind, Kind::Tcp | Kind::Udp) {
                     config.transport(route, rule, &name)?;
                     continue;
                 }
-                if rule.spec.kind == Kind::Dashboard
-                    && (!settings.dashboard
-                        || rule.node != "local"
-                        || !all.get(&rule.panel).is_some_and(|r| {
-                            r.instance == "@panel" && r.enabled && r.redirect_to.is_none()
-                        }))
-                {
-                    continue;
+                if rule.spec.kind == Kind::Dashboard {
+                    if !settings.dashboard {
+                        continue;
+                    }
+                    let Some(site) = crate::dashboard::Site::active(all, route) else {
+                        continue;
+                    };
+                    dashboard = Some(site);
                 }
             } else if route.enabled {
                 upstream(&route.target)?;
@@ -156,21 +158,9 @@ impl Config {
                 }
             };
             let rule = format!("Host(`{host}`)");
-            if let Some(editor) = editor.filter(|e| e.spec.kind == Kind::Dashboard) {
-                let replacement = format!(
-                    "https://{}/#traefik-dashboard/{}",
-                    editor.panel, editor.node
-                );
-                config.rules["http"]["middlewares"][&name] =
-                    json!({"redirectRegex":{"regex":"^https?://.*$","replacement":replacement}});
-                for entry in ["web", "secure"] {
-                    let mut link = json!({"entryPoints":[entry],"service":"noop@internal","middlewares":[name],
-                        "rule":format!("{rule} && (Method(`GET`) || Method(`HEAD`))")});
-                    if entry == "secure" {
-                        link["tls"] = tls.clone();
-                    }
-                    config.rules["http"]["routers"][router_name(route, entry, "")] = link;
-                }
+            if let Some(site) = dashboard {
+                config.cookies(settings.bridge, &settings.secret);
+                config.dashboard_site(route, &site, &tls, true)?;
                 continue;
             }
             let destination = if let Some(primary) = &route.redirect_to {
@@ -303,6 +293,151 @@ impl Config {
         }}});
     }
 
+    fn cookies(&mut self, address: SocketAddr, secret: &str) {
+        // Never put credentials in the ForwardAuth URL. Auth removes the
+        // private headers and the final strip covers client-supplied values.
+        self.rules["http"]["middlewares"]["authenticate"] = json!({"headers":{"customRequestHeaders":{
+            "X-Arivo-Bridge":secret, "X-Arivo-Action":""
+        }}});
+        self.rules["http"]["middlewares"]["cookies"] = json!({"forwardAuth":{
+            "address":format!("http://{address}/cookies"),
+            "authRequestHeaders":["Cookie","X-Arivo-Bridge"],
+            "authResponseHeaders":["Cookie","X-Arivo-Bridge","X-Arivo-Action"],
+            "trustForwardHeader":false, "forwardBody":false
+        }});
+    }
+
+    pub(super) fn dashboard_site(
+        &mut self,
+        route: &Route,
+        site: &crate::dashboard::Site,
+        tls: &Value,
+        hosted: bool,
+    ) -> Result<()> {
+        let editor = route.editor.as_deref().ok_or(DASHBOARD_REFRESH)?;
+        let name = format!("route-{}", editor.id);
+        let host = format!("Host(`{}`)", route.host);
+        let replacement = if hosted {
+            site.destination()
+        } else {
+            format!("https://{}/#traefik-dashboard/local", editor.panel)
+        };
+        let http = &mut self.rules["http"];
+        http["middlewares"][&name] =
+            json!({"redirectRegex":{"regex":"^https?://.*$","replacement":replacement}});
+        for entry in ["web", "secure"] {
+            let mut link = json!({"entryPoints":[entry],"service":"noop@internal","middlewares":[name],
+                "rule":format!("{host} && (Method(`GET`) || Method(`HEAD`))")});
+            if hosted {
+                link["priority"] = json!(1);
+            }
+            if entry == "secure" {
+                link["tls"] = tls.clone();
+            }
+            http["routers"][router_name(route, entry, "")] = link;
+        }
+        if !hosted {
+            return Ok(());
+        }
+        // The dashboard hostname is a separate origin. Never expose the
+        // panel API, static files or Traefik's own API on that origin.
+        let service = format!("panel-{name}");
+        http["services"][&service] = json!({"loadBalancer":{
+            "passHostHeader":true,"servers":[{"url":format!("http://{}",site.upstream)}]
+        }});
+        let mut strip = json!({"headers":{"customRequestHeaders":{
+            "Authorization":"", "X-Arivo-Bridge":"", "X-Arivo-Action":"", "X-Arivo-Probe":""
+        }}});
+        http["middlewares"]["dashboard-read"] = strip.clone();
+        strip["headers"]["customRequestHeaders"]["Cookie"] = json!("");
+        http["middlewares"]["dashboard-public"] = strip;
+        // Only the read needs its dedicated view cookie. The existing
+        // cookie filter removes ordinary Arivo sessions before forwarding.
+        for (method, path) in [
+            ("POST", "traefik-view"),
+            ("POST", "traefik-read"),
+            ("GET", "traefik-frame"),
+        ] {
+            let middleware = if path == "traefik-read" {
+                json!(["authenticate", "cookies", "dashboard-read"])
+            } else {
+                json!(["dashboard-public"])
+            };
+            http["routers"][format!("{service}-{path}")] = json!({
+                "entryPoints":["secure"],"service":service,"tls":tls,
+                "priority":2,"middlewares":middleware,
+                "rule":format!("{host} && Method(`{method}`) && Path(`/{path}`)")
+            });
+        }
+        Ok(())
+    }
+
+    // Reconstruct only Dashboard-owned records. The on-disk provider may
+    // also contain transfers, grants and routes unrelated to this update.
+    // Never regenerate, discard or overwrite any of those records.
+    pub(super) fn upgrade_dashboard(
+        all: &Routes,
+        rules: &mut Value,
+        bridge: SocketAddr,
+        secret: &str,
+    ) -> Result<bool> {
+        let mut old = Self::default();
+        let mut new = Self::default();
+        let http = &rules["http"];
+        for route in all.values() {
+            let Some(site) = crate::dashboard::Site::active(all, route) else {
+                continue;
+            };
+            let panel = &all[&route.editor.as_deref().ok_or(DASHBOARD_REFRESH)?.panel];
+            let service = router_name(panel, "secure", "");
+            ensure!(
+                http["routers"][&service]["service"] == service
+                    && http["services"][&service]["loadBalancer"]["servers"]
+                        == json!([{"url":format!("http://{}",site.upstream)}]),
+                DASHBOARD_REFRESH
+            );
+            let tls = &http["routers"][router_name(route, "secure", "")]["tls"];
+            ensure!(
+                *tls == json!({}) || *tls == json!({"certResolver":"arivo"}),
+                DASHBOARD_REFRESH
+            );
+            old.dashboard_site(route, &site, tls, false)?;
+            new.dashboard_site(route, &site, tls, true)?;
+        }
+        if old.rules.is_null() {
+            return Ok(false);
+        }
+        new.cookies(bridge, secret);
+        let matches = |expected: &Value| {
+            expected["http"].as_object().is_some_and(|sections| {
+                sections.iter().all(|(section, records)| {
+                    records.as_object().is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|(key, value)| http[section][key] == *value)
+                    })
+                })
+            })
+        };
+        if matches(&new.rules) {
+            return Ok(false);
+        }
+        ensure!(matches(&old.rules), DASHBOARD_REFRESH);
+        for (section, records) in new.rules["http"].as_object().ok_or(DASHBOARD_REFRESH)? {
+            for (key, value) in records.as_object().ok_or(DASHBOARD_REFRESH)? {
+                let existing = &rules["http"][section][key];
+                ensure!(
+                    existing.is_null()
+                        || existing == value
+                        || existing == &old.rules["http"][section][key],
+                    DASHBOARD_REFRESH
+                );
+                rules["http"][section][key] = value.clone();
+            }
+        }
+        Ok(true)
+    }
+
     fn application(
         &mut self,
         route: &Route,
@@ -316,18 +451,7 @@ impl Config {
             "X-Arivo-Bridge":"", "X-Arivo-Action":""
         }}});
         if app {
-            // Never put credentials in the ForwardAuth URL. Auth removes the
-            // private headers and the final strip also covers the panel and
-            // client-supplied values, independently of cookie processing.
-            self.rules["http"]["middlewares"]["authenticate"] = json!({"headers":{"customRequestHeaders":{
-                "X-Arivo-Bridge":settings.secret, "X-Arivo-Action":""
-            }}});
-            self.rules["http"]["middlewares"]["cookies"] = json!({"forwardAuth":{
-                "address":format!("http://{}/cookies",settings.bridge),
-                "authRequestHeaders":["Cookie","X-Arivo-Bridge"],
-                "authResponseHeaders":["Cookie","X-Arivo-Bridge","X-Arivo-Action"],
-                "trustForwardHeader":false, "forwardBody":false
-            }});
+            self.cookies(settings.bridge, &settings.secret);
         }
         // The target receives the original path. Explicit priorities keep nested
         // prefixes in order regardless of Traefik's rule length heuristics.
@@ -510,6 +634,18 @@ impl Config {
     }
 }
 
+// Traefik 3.8.3 fills in "options": "default" on live HTTP TLS routers
+// when the Dashboard lists them. Keep all explicit TLS settings exact.
+fn default_http_tls(expected: &Value, actual: &Value) -> bool {
+    let (Some(wanted), Some(live)) = (expected.as_object(), actual.as_object()) else {
+        return false;
+    };
+    !wanted.contains_key("options")
+        && actual["options"] == "default"
+        && live.len() == wanted.len() + 1
+        && wanted.iter().all(|(k, v)| live.get(k) == Some(v))
+}
+
 pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
     for (protocol, section, raw) in [
         ("http", "routers", "routers"),
@@ -543,7 +679,10 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
             if section == "routers" {
                 for key in ["entryPoints", "rule", "service", "tls"] {
                     ensure!(
-                        item[key] == spec[key],
+                        item[key] == spec[key]
+                            || (protocol == "http"
+                                && key == "tls"
+                                && default_http_tls(&spec[key], &item[key])),
                         crate::language::Text {
                             key: "server.checks.field",
                             args: serde_json::json!({"key": key.to_string(),"raw": raw.to_string(),"id": id.to_string()})
@@ -576,7 +715,10 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
                 );
             } else if section == "services" {
                 ensure!(
-                    item["loadBalancer"]["servers"] == spec["loadBalancer"]["servers"],
+                    item["loadBalancer"]["servers"] == spec["loadBalancer"]["servers"]
+                        && spec["loadBalancer"]
+                            .get("passHostHeader")
+                            .is_none_or(|v| item["loadBalancer"]["passHostHeader"] == *v),
                     crate::language::Text {
                         key: "server.checks.address",
                         args: serde_json::json!({"id": id.to_string()})

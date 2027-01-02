@@ -119,7 +119,7 @@ pub async fn query(node: &Node, data: Value) -> Result<Value> {
             let info=changes.and_then(|s|serde_json::from_str::<Value>(&s).ok());
             Ok(crate::store::with_event_text(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,"kind":row.get::<_,String>(2)?,"target":row.get::<_,Option<String>>(3)?,
                 "actor":row.get::<_,Option<String>>(4)?,"outcome":row.get::<_,Option<String>>(5)?,"login":row.get::<_,Option<String>>(6)?,
-                "method":row.get::<_,Option<String>>(7)?,"message":row.get::<_,String>(8)?,"reason":row.get::<_,Option<String>>(9)?,"changes":info}),row.get(11)?))
+                "method":row.get::<_,Option<String>>(7)?,"message":row.get::<_,String>(8)?,"reason":row.get::<_,Option<String>>(9)?,"changes":info}),crate::store::event_metadata(row,11)?))
         })?;
         let mut items=rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let more=items.len()>limit;

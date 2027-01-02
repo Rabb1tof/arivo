@@ -78,7 +78,7 @@ def exercise(panel, user, work, port, base, managed):
                 "--wait", "--pipe", "--property=BindReadOnlyPaths=" + str(managed.parents[1]) + ":/etc/ssh",
                 "--", "/usr/sbin/sshd", "-T", *args], capture_output=True, text=True, timeout=10)
             print("SSH fixture effective", "account" if args else "global", read.returncode,
-                  [line for line in read.stdout.splitlines() if line.startswith((
+                  [line for line in read.stdout.splitlines() if line.lower().startswith((
                     "port ", "listenaddress ", "pubkeyauthentication ", "permitrootlogin ",
                     "authenticationmethods ", "pubkeyauthoptions ", "permittty "))])
     assert initial["key_management"] and initial["keys"] == []

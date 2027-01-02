@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     language::{Language, Msg, Text},
+    notify::{DisplayClock, SshPacket},
     store::Store,
 };
 use futures_util::StreamExt;
@@ -87,6 +88,28 @@ struct Starts {
 struct Burst {
     attempts: VecDeque<(i64, bool)>,
     invalid: usize,
+}
+
+// Do not infer the timestamp from localized text. The first contributing
+// attempt governs visibility, the threshold crossing is the actual event.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Serialize))]
+struct Notice {
+    since: i64,
+    at: i64,
+    method: Option<LoginMethod>,
+    line: Text,
+}
+
+impl Notice {
+    fn new(at: i64, line: Text) -> Self {
+        Self {
+            since: at,
+            at,
+            method: None,
+            line,
+        }
+    }
 }
 
 use crate::ssh_admin::stamp;
@@ -226,7 +249,7 @@ impl Watch {
 
     // Each line carries its earliest contributing observation. A destination
     // added during an outage cannot receive even a summary of earlier events.
-    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<(i64, Text)> {
+    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<Notice> {
         let mut notices = Vec::new();
         let clock = sample.at;
         let logins = self.settings.logins();
@@ -242,7 +265,7 @@ impl Watch {
             || (self.settings.expiry && sample.keys.is_some() && keys_since < floor);
         if !baseline && lost {
             self.gap = clock;
-            notices.push((
+            notices.push(Notice::new(
                 clock,
                 Text {
                     key: "server.ssh_watch.lost",
@@ -252,7 +275,7 @@ impl Watch {
         }
         if !baseline && logins && sample.partial && !self.partial {
             self.gap = clock;
-            notices.push((
+            notices.push(Notice::new(
                 clock,
                 Text {
                     key: "server.ssh_watch.partial",
@@ -333,7 +356,10 @@ impl Watch {
                         if let Some(user) = account {
                             args["user"] = json!(user);
                         }
-                        notices.push((e.at, Text { key, args }));
+                        notices.push(Notice {
+                            method: e.method,
+                            ..Notice::new(e.at, Text { key, args })
+                        });
                     }
                 } else if self.settings.failures
                     && !baseline
@@ -365,12 +391,15 @@ impl Watch {
                         } else {
                             "server.ssh_watch.failures"
                         };
-                        notices.push((window.attempts[0].0, Text { key, args }));
+                        notices.push(Notice {
+                            since: window.attempts[0].0,
+                            ..Notice::new(e.at, Text { key, args })
+                        });
                     }
                 }
             }
         } else if !baseline && self.journal != Some(false) && logins {
-            notices.push((
+            notices.push(Notice::new(
                 clock,
                 Text {
                     key: "server.ssh_watch.offline",
@@ -412,13 +441,16 @@ impl Watch {
                         } else {
                             "server.ssh_watch.expires"
                         };
-                        notices.push((
-                            expires.min(clock),
-                            Text {
-                                key,
-                                args: json!({"time":stamp(expires),"user":user}),
-                            },
-                        ));
+                        notices.push(Notice {
+                            since: expires.min(clock),
+                            ..Notice::new(
+                                expires,
+                                Text {
+                                    key,
+                                    args: json!({"time":stamp(expires),"user":user}),
+                                },
+                            )
+                        });
                     }
                 }
             }
@@ -437,7 +469,9 @@ async fn read_sample(
     since: i64,
     settings: &Settings,
 ) -> Result<Snapshot> {
-    let query = json!({"since":since,"journal":settings.logins(),"keys":settings.expiry,"login_names":settings.all_logins,"failure_details":settings.failures});
+    let query = json!({"since":since,"journal":settings.logins(),"keys":settings.expiry,
+        "login_names":settings.all_logins,"failure_details":settings.failures,
+        "auth_method":settings.external && (settings.all_logins || settings.new_ip || settings.root)});
     let raw = if id == "local" {
         node.call("ssh-protection-sample", query).await?
     } else {
@@ -609,12 +643,13 @@ fn inbox_batch(rows: &[&Text], first: bool) -> Text {
         args: json!({"first":inbox_batch(left,false),"rest":inbox_batch(right,false)}),
     }
 }
-fn inbox_batches(rows: &[(i64, Text)]) -> Result<Vec<Text>> {
+fn inbox_batches(rows: &[Notice]) -> Result<Vec<Text>> {
     let mut result = Vec::new();
     let mut batch = Vec::new();
     let prefix = "SSH · ".chars().count();
     let mut used = prefix;
-    for (_, row) in rows {
+    for row in rows {
+        let row = &row.line;
         let size = row.english().chars().count();
         ensure!(size + prefix <= 640, Msg("server.ssh.alert_line"));
         if batch.len() == 8 || (!batch.is_empty() && used + size > 640) {
@@ -631,41 +666,152 @@ fn inbox_batches(rows: &[(i64, Text)]) -> Result<Vec<Text>> {
     Ok(result)
 }
 
-// Keep each event intact. The journal and outbound transports have distinct
-// character limits, including the prefix and every joining newline.
-fn packets(
-    rows: &[(i64, Text)],
-    since: i64,
-    prefix: &str,
-    language: Language,
-) -> Result<Vec<String>> {
-    let limit = 1500;
-    let head = prefix.chars().count();
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut used = 0;
-    for (_, row) in rows.iter().filter(|(at, _)| *at >= since) {
-        let row = row.render(language);
-        let length = row.chars().count();
-        ensure!(
-            head + length <= limit,
-            crate::language::Msg("server.ssh.alert_line")
-        );
-        if !current.is_empty() && used + 1 + length > limit {
-            result.push(std::mem::take(&mut current));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Login,
+    Failures,
+    Journal,
+    Keys,
+}
+
+impl Notice {
+    fn section(&self) -> Section {
+        match self.line.key {
+            "server.ssh_watch.invalid" | "server.ssh_watch.failures" => Section::Failures,
+            "server.ssh_watch.expired" | "server.ssh_watch.expires" => Section::Keys,
+            "server.ssh_watch.lost" | "server.ssh_watch.partial" | "server.ssh_watch.offline" => {
+                Section::Journal
+            }
+            _ => Section::Login,
         }
-        if current.is_empty() {
-            current.push_str(prefix);
-            used = head;
-        } else {
-            current.push('\n');
-            used += 1;
-        }
-        current.push_str(&row);
-        used += length;
     }
-    if !current.is_empty() {
-        result.push(current);
+
+    fn details(&self, language: Language, clock: &DisplayClock) -> String {
+        let args = &self.line.args;
+        let mut lines = Vec::new();
+        let time = clock.at(self.at);
+        match self.section() {
+            Section::Login => {
+                let root = matches!(
+                    self.line.key,
+                    "server.ssh_watch.root" | "server.ssh_watch.root_new"
+                );
+                let fresh = matches!(
+                    self.line.key,
+                    "server.ssh_watch.root_new"
+                        | "server.ssh_watch.new"
+                        | "server.ssh_watch.new_named"
+                );
+                // Account names only enter the inbox arguments if the
+                // corresponding subscription already allows them.
+                if let Some(user) = root.then_some("root").or_else(|| args["user"].as_str()) {
+                    lines.push(language.format("delivery.user", &json!({"value":user})));
+                }
+                let source = if fresh {
+                    "delivery.ssh_new"
+                } else {
+                    "delivery.ssh_source"
+                };
+                lines.push(language.format(source, &json!({"value":args["ip"]})));
+                if let Some(method) = self.method {
+                    let label = match method {
+                        LoginMethod::Publickey => "delivery.ssh_key",
+                        LoginMethod::Password => "server.trace.password",
+                        LoginMethod::KeyboardInteractive => "delivery.ssh_interactive",
+                    };
+                    lines.push(language.format(
+                        "delivery.ssh_method",
+                        &json!({"value":language.format(label, &json!({}))}),
+                    ));
+                }
+            }
+            Section::Failures => {
+                lines.push(language.format("delivery.ssh_source", &json!({"value":args["ip"]})));
+                lines.push(language.format("delivery.ssh_count", &json!({"count":args["count"]})));
+                if let Some(invalid) = args.get("invalid") {
+                    lines.push(language.format("delivery.ssh_invalid", &json!({"count":invalid})));
+                }
+            }
+            Section::Journal | Section::Keys => {
+                let mut line = self.line.clone();
+                line.args["time"] = json!(time);
+                return line.render(language);
+            }
+        }
+        lines.push(language.format("delivery.when", &json!({"value":time.render(language)})));
+        lines.join("\n")
+    }
+}
+
+// Keep each event intact and preserve order within each kind of alert. One
+// heading and one next step per packet keep repeated logins compact without
+// mixing a failed attempt with a successful sign-in. Count events, not lines.
+fn packets(
+    rows: &[Notice],
+    since: i64,
+    server: &str,
+    language: Language,
+    clock: &DisplayClock,
+    link: Option<&str>,
+) -> Result<Vec<SshPacket>> {
+    const LIMIT: usize = 1500;
+    let server = language.format("delivery.server", &json!({"value":server}));
+    let mut result = Vec::new();
+    for section in [
+        Section::Login,
+        Section::Failures,
+        Section::Journal,
+        Section::Keys,
+    ] {
+        let mut selected = rows
+            .iter()
+            .filter(|row| row.since >= since && row.section() == section)
+            .peekable();
+        if selected.peek().is_none() {
+            continue;
+        }
+        let (heading, hint) = match section {
+            Section::Login => ("delivery.ssh_login", "delivery.ssh_review"),
+            Section::Failures => ("delivery.ssh_failures", "delivery.ssh_check"),
+            Section::Journal => ("delivery.ssh_journal", "delivery.ssh_verify"),
+            Section::Keys => ("delivery.ssh_keys", "delivery.ssh_renew"),
+        };
+        let header = format!("{}\n{server}", language.format(heading, &json!({})));
+        let mut footer = format!("\n\n{}", language.format(hint, &json!({})));
+        if let Some(url) = link
+            && matches!(section, Section::Login | Section::Failures)
+        {
+            footer.push_str(&format!(
+                "\n{}\n{url}",
+                language.format("delivery.ssh_open", &json!({}))
+            ));
+        }
+        let fixed = header.encode_utf16().count() + footer.encode_utf16().count();
+        let mut used = fixed;
+        let mut body = header.clone();
+        let mut events = 0;
+        for notice in selected {
+            let detail = notice.details(language, clock);
+            let length = 2 + detail.encode_utf16().count();
+            ensure!(fixed + length <= LIMIT, Msg("server.ssh.alert_line"));
+            if used + length > LIMIT {
+                result.push(SshPacket {
+                    text: body + &footer,
+                    events,
+                });
+                body = header.clone();
+                used = fixed;
+                events = 0;
+            }
+            body.push_str("\n\n");
+            body.push_str(&detail);
+            used += length;
+            events += 1;
+        }
+        result.push(SshPacket {
+            text: body + &footer,
+            events,
+        });
     }
     Ok(result)
 }
@@ -701,7 +847,11 @@ async fn commit(
         return db.save(&key, &live).await;
     }
     let local = inbox_batches(&rows)?;
-    let server = name.chars().filter(|c| !c.is_control()).collect::<String>();
+    let server = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(255)
+        .collect::<String>();
     // The sample clock is captured before the journal read. Estimating
     // skew at commit time would expose earlier logins to recipients added
     // while the read was outstanding. Request start is the safe bound.
@@ -726,9 +876,16 @@ async fn commit(
                 return Ok(Vec::new());
             }
             let (channels, full) = if live.settings.external {
-                Notifications::enqueue_ssh_localized(&tx, &live.node, |from, language| {
+                let link = crate::access::notification_domain(&tx)
+                    .filter(|_| {
+                        live.node == "local"
+                            || Uuid::parse_str(&live.node)
+                                .is_ok_and(|id| id.to_string() == live.node)
+                    })
+                    .map(|host| format!("https://{host}/#security/{}", live.node));
+                Notifications::enqueue_ssh_localized(&tx, &live.node, |from, language, clock| {
                     let since = live.starts.external.max(from.saturating_add(offset));
-                    packets(&rows, since, &format!("SSH · {server} · "), language)
+                    packets(&rows, since, &server, language, clock, link.as_deref())
                 })?
             } else {
                 (Vec::new(), false)
@@ -851,6 +1008,7 @@ mod tests {
             invalid: false,
             root,
             login: None,
+            method: None,
         };
         Snapshot {
             at,
@@ -879,20 +1037,22 @@ mod tests {
             "rules":{"local":{"routes":{"urgent":["mail","telegram"]}}}}),
         )
         .await?;
-        for (id, tag) in [("mail", "de"), ("telegram", "ru")] {
+        for (id, tag, zone) in [("mail", "de", ""), ("telegram", "ru", "Europe/Moscow")] {
             let channels = notify.call(&node, "channels", json!({})).await?;
             notify
                 .call(
                     &node,
                     "channel-set",
-                    json!({"channel":id,"config":{"language":tag,
+                    json!({"channel":id,"config":{"language":tag,"timezone":zone,
                 "language_revision":channels["channels"][id]["language_revision"]}}),
                 )
                 .await?;
         }
+        db.save("access", &json!({"mode":"domain","domain":"panel.example.org","pending":"candidate.example.org"})).await?;
         let mut observation = sample(time, "192.0.2.54", true, false);
         let mut item = observation.journal.as_ref().unwrap()[0].clone();
         item.login = Some("alice".into());
+        item.method = Some(LoginMethod::Publickey);
         observation.journal = Some(vec![item; 8]);
         commit(&db, &notify, &current, time, Ok(observation), "Köln · Ж").await?;
         let rows = db.events(Some("security".into()), 20).await?;
@@ -913,11 +1073,82 @@ mod tests {
                 .iter()
                 .find(|row| row["language"] == tag)
                 .unwrap();
-            assert_eq!(
-                delivery["message"],
-                line.replacen("SSH · ", "SSH · Köln · Ж · ", 1)
-            );
+            let body = field(delivery, "message");
+            let (title, account, method, stamp, step) = if tag == "ru" {
+                (
+                    "Успешный вход по SSH",
+                    "Пользователь  alice",
+                    "Способ входа  SSH-ключ",
+                    "27.10.2024 09:59:05 · Europe/Moscow (UTC+03:00)",
+                    "Журнал → Входы и действия",
+                )
+            } else {
+                (
+                    "Erfolgreiche SSH-Anmeldung",
+                    "Benutzer  alice",
+                    "Anmeldeverfahren  SSH-Schlüssel",
+                    "27.10.2024 06:59:05 UTC",
+                    "Protokoll → Anmeldungen und Aktionen",
+                )
+            };
+            assert!(body.starts_with(title));
+            for value in [account, method, "192.0.2.54", stamp] {
+                assert_eq!(body.matches(value).count(), 8, "{body}");
+            }
+            for value in [
+                "Köln · Ж",
+                step,
+                "https://panel.example.org/#security/local",
+            ] {
+                assert_eq!(body.matches(value).count(), 1, "{body}");
+            }
+            assert!(!body.contains("candidate"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_local_hour_distinguishes_ssh_instants_without_disclosing_accounts() -> Result<()> {
+        let time = 1_729_989_000;
+        let mut current = watch();
+        current.checked = time - 10;
+        current.settings.root = false;
+        let mut observation = sample(time, "192.0.2.54", true, true);
+        let mut item = observation.journal.as_ref().unwrap()[0].clone();
+        item.login = Some("root".into());
+        item.method = Some(LoginMethod::KeyboardInteractive);
+        observation.journal = Some(vec![item.clone()]);
+        let mut rows = current.collect(observation, false);
+        item.at += 3600;
+        item.ip = "192.0.2.55".parse()?;
+        item.login = Some("private-name".into());
+        item.root = false;
+        item.method = Some(LoginMethod::Password);
+        let mut later = sample(item.at, "192.0.2.55", true, false);
+        later.journal = Some(vec![item]);
+        rows.extend(current.collect(later, false));
+        let out = packets(
+            &rows,
+            time,
+            "edge",
+            crate::language::resolve("mail", "en"),
+            &DisplayClock::new("Europe/Berlin"),
+            None,
+        )?;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].events, 2);
+        let text = &out[0].text;
+        for value in [
+            "02:30:00 · Europe/Berlin (UTC+02:00)",
+            "02:30:00 · Europe/Berlin (UTC+01:00)",
+            "Authentication  Keyboard-interactive",
+            "Authentication  Password",
+            "192.0.2.54",
+            "192.0.2.55",
+        ] {
+            assert_eq!(text.matches(value).count(), 1, "{text}");
+        }
+        assert!(!text.contains("root") && !text.contains("private-name"));
         Ok(())
     }
 
@@ -940,7 +1171,12 @@ mod tests {
         let mut resumed: Watch = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
         let mut next = sample(at + 2, "192.0.2.1", true, true);
         next.journal.as_mut().unwrap().truncate(1);
-        assert!(resumed.collect(next, false)[0].1.english().contains("root"));
+        assert!(
+            resumed.collect(next, false)[0]
+                .line
+                .english()
+                .contains("root")
+        );
         let mut duplicate = sample(at + 2, "192.0.2.1", true, true);
         duplicate.at += 1;
         duplicate.journal.as_mut().unwrap().truncate(1);
@@ -1043,6 +1279,7 @@ mod tests {
                                 accepted: true,
                                 invalid: false,
                                 login: Some("demo".into()),
+                                method: None,
                             },
                             Event {
                                 at: at + 12,
@@ -1051,6 +1288,7 @@ mod tests {
                                 accepted: true,
                                 invalid: false,
                                 login: Some("demo".into()),
+                                method: None,
                             },
                         ])
                     } else {
@@ -1101,30 +1339,32 @@ mod tests {
                 assert_eq!(
                     notices
                         .iter()
-                        .filter(|(_, s)| s.english().contains("192.0.2.10"))
+                        .filter(|s| s.line.english().contains("192.0.2.10"))
                         .count(),
                     1
                 );
                 assert_eq!(
                     notices
                         .iter()
-                        .filter(|(_, s)| s.english().contains("expired"))
+                        .filter(|s| s.line.english().contains("expired"))
                         .count(),
                     1
                 );
                 assert!(
                     !notices
                         .iter()
-                        .any(|(_, s)| s.english().contains("Successful sign-in")
-                            || s.english().contains("Sign-in failures")
-                            || s.english().contains("demo · 192"))
+                        .any(|s| s.line.english().contains("Successful sign-in")
+                            || s.line.english().contains("Sign-in failures")
+                            || s.line.english().contains("demo · 192"))
                 );
                 assert!(
                     packets(
                         &notices,
                         state.starts.external,
-                        "SSH · test · ",
-                        crate::language::resolve("mail", "en")
+                        "test",
+                        crate::language::resolve("mail", "en"),
+                        &DisplayClock::new(""),
+                        None,
                     )?
                     .is_empty()
                 );
@@ -1227,9 +1467,10 @@ mod tests {
                         )
                     };
                     let count = if all { 1 } else { 2 };
-                    assert_eq!(text("mail")?.matches("Sign-in as root").count(), 1 + count);
+                    assert_eq!(text("mail")?.matches("User  root").count(), 1 + count);
                     let new = text("webhook")?;
-                    assert_eq!(new.matches("Sign-in as root").count(), count);
+                    assert_eq!(new.matches("User  root").count(), count);
+                    assert_eq!(new.matches(&timestamp(next)).count(), count);
                     assert!(!new.contains(&timestamp(at)));
                     Ok(())
                 })
@@ -1302,6 +1543,7 @@ mod tests {
                 invalid: offset % 2 == 0,
                 root: false,
                 login: None,
+                method: None,
             })
         };
         let snapshot = |at, journal| Snapshot {
@@ -1320,22 +1562,32 @@ mod tests {
             false,
         ));
         assert_eq!(expected.len(), 2);
-        assert_eq!(expected[0].0, first);
-        assert_eq!(expected[1].0, second);
+        assert_eq!(expected[0].since, first);
+        assert_eq!(expected[1].since, second);
 
         initial.collect(snapshot(base + 100, None), false);
         let mut delayed: Watch = serde_json::from_slice(&serde_json::to_vec(&initial)?)?;
         let batch = || Some(attempts(second).chain(attempts(first)).collect());
         let lines = delayed.collect(snapshot(second + 10, batch()), false);
         assert_eq!(json!(lines), json!(expected));
-        assert!(lines.iter().all(|(_, line)| line.english().contains("— 3")));
+        assert!(lines.iter().all(|row| row.line.english().contains("— 3")));
         let external = packets(
             &lines,
             first + 1,
-            "SSH · ",
+            "demo",
             crate::language::resolve("mail", "en"),
+            &DisplayClock::new(""),
+            None,
         )?;
-        assert_eq!(external, [format!("SSH · {}", expected[1].1)]);
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].events, 1);
+        assert_eq!(
+            external[0].text,
+            format!(
+                "Repeated SSH sign-in failures\nServer  demo\n\nSource IP  192.0.2.20\nFailures in 10 minutes  5\nOf these, unknown user before authentication  3\nTime  {}\n\nReview Log → Sign-ins and actions. Check SSH protection for this IP and the active port.",
+                timestamp(second + 4)
+            )
+        );
         assert!(
             delayed
                 .collect(snapshot(second + 20, batch()), false)
@@ -1388,7 +1640,7 @@ mod tests {
             false,
         );
         assert_eq!(notices.len(), 1);
-        assert!(notices[0].1.english().contains("— 5"));
+        assert!(notices[0].line.english().contains("— 5"));
     }
 
     #[tokio::test]
@@ -1527,6 +1779,7 @@ mod tests {
                 accepted: true,
                 root: false,
                 login: None,
+                method: None,
             };
             let expired = ("testuser".to_owned(), key, at + 30);
             let base = Snapshot {
@@ -1556,7 +1809,7 @@ mod tests {
             assert_eq!(
                 notices
                     .iter()
-                    .filter(|s| s.1.english().contains("192.0.2.31"))
+                    .filter(|s| s.line.english().contains("192.0.2.31"))
                     .count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
@@ -1564,7 +1817,7 @@ mod tests {
             assert_eq!(
                 notices
                     .iter()
-                    .filter(|s| s.1.english().contains("expired"))
+                    .filter(|s| s.line.english().contains("expired"))
                     .count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
@@ -1598,17 +1851,17 @@ mod tests {
         let events = state.collect(old, false);
         assert_eq!(events.len(), 1);
         assert!(
-            events[0].1.english().contains("Sign-in failures")
-                && events[0].1.english().contains(&timestamp(at + 80))
+            events[0].line.english().contains("Sign-in failures")
+                && events[0].line.english().contains(&timestamp(at + 80))
         );
         let mut part = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
         part.partial = true;
         let partial = state.collect(part, false);
-        assert!(partial.iter().any(|s| s.1.english().contains("part of")));
+        assert!(partial.iter().any(|s| s.line.english().contains("part of")));
         assert_eq!(
             partial
                 .iter()
-                .filter(|s| s.1.english().contains("root"))
+                .filter(|s| s.line.english().contains("root"))
                 .count(),
             1
         );
@@ -1620,14 +1873,15 @@ mod tests {
             accepted: true,
             root: false,
             login: None,
+            method: None,
         });
         full.at += 5;
         let recovered = state.collect(full, false);
         assert_eq!(recovered.len(), 1, "{recovered:?}");
-        assert!(recovered[0].1.english().contains("192.0.2.7"));
+        assert!(recovered[0].line.english().contains("192.0.2.7"));
         let lost = state.collect(empty(at + 2 * DAY), false);
         assert_eq!(lost.len(), 1);
-        assert!(lost[0].1.english().contains("last 24 hours"));
+        assert!(lost[0].line.english().contains("last 24 hours"));
         assert!(state.collect(empty(at + 2 * DAY + 5), false).is_empty());
     }
 
@@ -1648,11 +1902,11 @@ mod tests {
         let next = state.collect(sample(start + 2, "192.0.2.2", true, false), false);
         assert!(
             next.len() == 1
-                && next[0].1.english().contains("a new address")
-                && next[0].1.english().contains("UTC")
+                && next[0].line.english().contains("a new address")
+                && next[0].line.english().contains("UTC")
         );
         let root = state.collect(sample(start + 3, "192.0.2.2", true, true), false);
-        assert!(root.len() == 1 && root[0].1.english().contains("root"));
+        assert!(root.len() == 1 && root[0].line.english().contains("root"));
         assert!(
             state
                 .collect(sample(start + 4, "192.0.2.2", true, true), false)
@@ -1661,8 +1915,8 @@ mod tests {
         let failures = state.collect(sample(start + 5, "192.0.2.3", false, false), false);
         assert!(
             failures.len() == 1
-                && failures[0].1.english().contains("192.0.2.3")
-                && failures[0].1.english().contains("5")
+                && failures[0].line.english().contains("192.0.2.3")
+                && failures[0].line.english().contains("5")
         );
         assert!(
             state
@@ -1695,15 +1949,15 @@ mod tests {
         let both = state.collect(reading(0), false);
         assert_eq!(both.len(), 2);
         assert!(
-            both[0].1.english().contains("unavailable")
-                && both[1].1.english().contains("anna")
-                && both[1].1.english().contains("expires")
+            both[0].line.english().contains("unavailable")
+                && both[1].line.english().contains("anna")
+                && both[1].line.english().contains("expires")
         );
         assert_eq!(state.journal, Some(false));
         assert!(state.collect(reading(12), false).is_empty());
         let expired = state.collect(reading(301), false);
         assert_eq!(expired.len(), 1);
-        assert!(expired[0].1.english().contains("expired"));
+        assert!(expired[0].line.english().contains("expired"));
         assert!(state.collect(reading(360), false).is_empty());
         assert!(
             state
@@ -1759,6 +2013,7 @@ mod tests {
                         root: false,
                         accepted: true,
                         login: Some(name.clone()),
+                        method: None,
                     })
                     .collect(),
             ),
@@ -1815,6 +2070,7 @@ mod tests {
         for name in &names {
             let line = format!(" · {name} · {ip}");
             assert_eq!(body.matches(&line).count(), 1);
+            let line = format!("User  {name}\nSource IP  {ip}");
             for dest in ["webhook", "telegram"] {
                 assert_eq!(
                     saved
@@ -1973,6 +2229,11 @@ mod tests {
         assert!(
             body.contains("192.0.2.8")
                 && body.contains("test-node")
+                && body.contains("User  root")
+                && body.contains("New source IP")
+                && body.contains("Log → Sign-ins and actions")
+                && !body.contains("Authentication")
+                && !body.contains("https://")
                 && !body.contains("192.0.2.10")
         );
         Ok(())

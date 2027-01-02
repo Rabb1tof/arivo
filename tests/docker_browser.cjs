@@ -437,6 +437,46 @@ module.exports = async function dockerBrowser(browser) {
     current = { ...current, items, docker_guard: true };
     await action('sync-services').click();
     await row('done').waitFor();
+    const available = current;
+    const switching = {
+      ...available,
+      version: 0,
+      items: [],
+      control: false,
+      busy: true,
+      warning_presentation: { key: 'server.services.busy', args: {} },
+      sources: { docker: { at: 1700000000, available: false, complete: false } },
+    };
+    current = switching;
+    await action('sync-services').click();
+    await note.filter({ hasText: 'Идёт операция с проектом' }).waitFor();
+    assert.match(await row('frontend').innerText(), /требуется сверка/);
+    assert.doesNotMatch(await note.innerText(), /Docker недоступен/);
+    await row('frontend').locator('[data-action=service-menu]').click();
+    const paused = by('dialog[open]');
+    await paused.filter({ hasText: 'Идёт операция с проектом' }).waitFor();
+    assert.doesNotMatch(await paused.innerText(), /Нужен исполнитель|arivo-broker/);
+    assert.equal(
+      await paused
+        .locator('[data-action=service-power]:enabled,[data-action=restart-service]:enabled')
+        .count(),
+      0,
+    );
+    await page.keyboard.press('Escape');
+    // The next snapshot must recover the list even when the operation
+    // completed within the same second and the inventory version did not advance.
+    current = available;
+    await note.waitFor({ state: 'hidden' });
+    assert.doesNotMatch(await row('frontend').innerText(), /требуется сверка/);
+    current = switching;
+    await page.goto(origin + '/#workload/docker%3Adb/' + items[2].docker.id);
+    await by('#view').filter({ hasText: 'Идёт операция с проектом' }).waitFor();
+    assert.doesNotMatch(await by('#view').innerText(), /Источник больше недоступен/);
+    current = available;
+    await by('#view [data-action=retry]').click();
+    await by('#service-management').waitFor();
+    await page.goto(origin + '/#services/docker');
+    await row('frontend').waitFor();
     current = {
       ...current,
       items: [],

@@ -695,9 +695,8 @@ module.exports = async function backupAndPlacement(browser) {
     console.log(
       'ok  a saved snapshot only retries verification, dialog close continues, server/session changes stop follow-ups',
     );
-    // The session-ended event returns the public screen to English. Start
-    // the next scenario in the fixture owner's restored Russian session.
-    assert.equal(await by('html').getAttribute('lang'), 'en');
+    // Session teardown clears the task, but preserves the display language.
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await hits(true);
     await page.reload();
     await by('#view').getByText(location, { exact: true }).waitFor();

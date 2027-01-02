@@ -145,14 +145,20 @@ def check(panel, node, start):
         assert events[0]["labels"]["method"]["key"] == "server.trace.ssh_key"
         assert events[0]["method"].startswith("SSH · ")
     request = dict(since=start, journal=True, keys=False, login_names=True)
-    observed = call("ssh-protection-sample", **request, failure_details=True)
+    observed = call("ssh-protection-sample", **request, failure_details=True, auth_method=True)
     # 1024 trusted rows, with five pairs of records each describing one event.
     assert observed["partial"] and len(observed["journal"]) == 1019
     assert sum(v["accepted"] for v in observed["journal"]) == 2
+    assert [v.get("method") for v in observed["journal"] if v["accepted"]] == ["password", "publickey"]
+    assert all("method" not in v for v in observed["journal"] if not v["accepted"])
     assert sum(v.get("invalid", False) for v in observed["journal"]) == 5
     assert "fixture-invalid" not in json.dumps(observed)
     again = call("ssh-protection-sample", **request)
-    assert again["journal"] == [{k: v for k, v in e.items() if k != "invalid"} for e in observed["journal"]]
+    assert again["journal"] == [{k: v for k, v in e.items() if k not in ("invalid", "method")}
+                                for e in observed["journal"]]
+    previous = call("ssh-protection-sample", **request, failure_details=True, auth_method=False)
+    assert previous["journal"] == [{k: v for k, v in e.items() if k != "method"}
+                                   for e in observed["journal"]]
 
 
 def main():

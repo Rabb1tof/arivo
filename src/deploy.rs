@@ -863,11 +863,29 @@ impl Node {
     // restart or after a lost reply compare only fingerprints, then retrieve
     // changed manifests one at a time to stay within the broker packet limit.
     async fn sync_instances_locked(&self) -> Result<()> {
+        self.sync_instances_before(None).await
+    }
+
+    async fn sync_instances_before(&self, deadline: Option<tokio::time::Instant>) -> Result<()> {
         if !self.sync_instances.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Bound only the inventory IPC. DeploymentIndex also reconciles
+        // durable native-switch receipts under deployment.lock. Never replay
+        // a deploy on timeout or interrupt a database save in progress.
+        // The next sync starts at the index and skips verified manifests.
+        let read = async |task| -> Result<Value> {
+            if let Some(end) = deadline {
+                let timeout = || crate::problem::NoReply(Msg("server.broker.reply"));
+                ensure!(tokio::time::Instant::now() < end, timeout());
+                return tokio::time::timeout_at(end, self.broker.run(task))
+                    .await
+                    .map_err(|_| timeout())?;
+            }
+            self.broker.run(task).await
+        };
         let index: BTreeMap<String, Option<String>> =
-            serde_json::from_value(self.broker.run(Task::DeploymentIndex).await?)?;
+            serde_json::from_value(read(Task::DeploymentIndex).await?)?;
         let mut changed = 0;
         for (id, fingerprint) in index {
             let key = format!("instance:{id}");
@@ -883,12 +901,11 @@ impl Node {
                     continue;
                 }
                 let item: Deployment = serde_json::from_value(
-                    self.broker
-                        .run(Task::ReadDeployment {
-                            id: id.clone(),
-                            fingerprint: fingerprint.clone(),
-                        })
-                        .await?,
+                    read(Task::ReadDeployment {
+                        id: id.clone(),
+                        fingerprint: fingerprint.clone(),
+                    })
+                    .await?,
                 )?;
                 ensure!(
                     item.config.id() == id && item.fingerprint()? == fingerprint,
@@ -919,12 +936,12 @@ impl Node {
         Ok(())
     }
 
-    async fn sync_if_idle(&self) -> Result<()> {
+    async fn sync_if_idle(&self, deadline: Option<tokio::time::Instant>) -> Result<()> {
         if self.sync_instances.load(Ordering::Acquire)
             && let Ok(_sync) = self.background_sync.try_lock()
             && let Ok(_guard) = self.jobs.try_acquire()
         {
-            self.sync_instances_locked().await?;
+            self.sync_instances_before(deadline).await?;
         }
         Ok(())
     }
@@ -939,11 +956,25 @@ impl Node {
     }
 
     pub async fn deployments(&self) -> Result<Vec<Deployment>> {
-        self.sync_if_idle().await?;
+        self.sync_if_idle(None).await?;
+        self.db.list("instance:").await
+    }
+
+    pub(crate) async fn inventory_deployments(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<Deployment>> {
+        self.sync_if_idle(Some(deadline)).await?;
+        // A concurrent recovery or write can leave only part of the index
+        // visible. Do not infer unmanaged targets from that partial state.
+        ensure!(
+            !self.sync_instances.load(Ordering::Acquire),
+            crate::problem::Busy::Project
+        );
         self.db.list("instance:").await
     }
     pub async fn deployment(&self, id: &str) -> Result<Deployment> {
-        self.sync_if_idle().await?;
+        self.sync_if_idle(None).await?;
         self.db
             .load(&format!("instance:{id}"))
             .await?
@@ -1107,16 +1138,51 @@ impl Node {
 
     pub async fn project_call(&self, op: &str, data: Value) -> Result<Value> {
         if op == "projects" {
-            let mut list = self.deployments().await?;
+            self.sync_if_idle(None).await?;
+            // A concurrent index recovery can be between two manifest
+            // writes. Do not retain that intermediate list across the wait.
+            let mut saved: Option<Vec<Deployment>> = if self.sync_instances.load(Ordering::Acquire)
+            {
+                None
+            } else {
+                Some(self.db.list("instance:").await?)
+            };
             // The updater holds the executor lock during the first discovery.
             // An uninitialized inventory does not mean every service stopped.
-            if !list.is_empty()
+            let mut writing = None;
+            if saved.as_ref().is_none_or(|list| !list.is_empty())
                 && self.broker.enabled()
-                && (self.metrics.inventory_version.load(Ordering::Acquire) == 0
-                    || self.services.needs_refresh())
+                && let Err(error) = self.refresh_if_needed().await
             {
-                self.refresh_services().await?;
+                // A write holds the slot after synchronizing the index. A
+                // bare Busy during startup or interrupted recovery does not
+                // prove that the saved list is complete.
+                if data["display_pending"] != true || self.paused_inventory(&error).await.is_none()
+                {
+                    return Err(error);
+                }
+                saved = None;
+                let writer = self.tasks.active_write();
+                if !self.sync_instances.load(Ordering::Acquire) {
+                    // The write finished while we checked the previous
+                    // snapshot. Recheck once, without replaying a mutation.
+                    self.refresh_if_needed().await?;
+                } else if let Some((
+                    target,
+                    "deploy" | "lifecycle" | "bind-domains" | "remove-instance"
+                    | "dependency-apply",
+                )) = writer
+                {
+                    writing = Some(target);
+                } else {
+                    return Err(error);
+                }
             }
+            let mut list = match saved {
+                Some(list) => list,
+                None => self.db.list("instance:").await?,
+            };
+            let invalidated = self.services.needs_refresh();
             let services = self.services.all.read().await;
             let sources = self.services.sources.read().await;
             let mut unknown = std::collections::BTreeSet::new();
@@ -1135,7 +1201,14 @@ impl Node {
                 list.iter()
                     .map(|d| {
                         let mut data = d.public_config(&address);
-                        if unknown.contains(&d.config.id()) {
+                        if writing
+                            .as_ref()
+                            .is_some_and(|target| invalidated || *target == d.config.id())
+                        {
+                            data["runtime"]["busy"] = json!(true);
+                            data["runtime"]["unknown"] = json!(true);
+                            data["runtime"]["running"] = json!(false);
+                        } else if unknown.contains(&d.config.id()) {
                             data["runtime"]["unknown"] = json!(true);
                         }
                         data

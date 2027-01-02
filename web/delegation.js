@@ -1234,6 +1234,7 @@ const names = {
   revision: phrase('audit.commit'),
   channel: phrase('delegation.channel'),
   message_language: phrase('language.message'),
+  message_timezone: phrase('channel.zone'),
   enabled: phrase('audit.enabled'),
   branch: phrase('version.branch'),
 };

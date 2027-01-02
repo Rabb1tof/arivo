@@ -416,11 +416,14 @@ class FakeExecutor:
                 raise ValueError("fixture refused systemd inventory")
             return self.units
         if op == "inventory":
-            return [dict(name=name,container="a"*64,image="example:local", manage="docker:"+name in self.managed_containers,
+            # A complete Docker snapshot has a unique ID for each container.
+            return [dict(name=name,container=letter*64,image="example:local", manage="docker:"+name in self.managed_containers,
                          state="running" if up else "exited")
-                    for name,up in [("fixture",self.online),("shop",True)]]
+                    for name,letter,up in [("fixture","a",self.online),("shop","b",True)]]
         if op == "deployment_index":
             return {}
+        if op == "has_custom_routes":
+            return False
         if op == "allow_restart":
             return True
         if op == "service_control" and msg["operation"] in ("grant", "revoke"):
@@ -1187,15 +1190,15 @@ class Controlled(PanelCase):
                                         resource="shop:prod",mode="deny")])
         target = "docker:shop"
         query = "/api/v1/nodes/local/logs/"+target+"?container="
-        with raw(reader,query+"a"*64) as response:
+        with raw(reader,query+"b"*64) as response:
             self.assertEqual(response.status,200)
             self.assertIn(b'"end":true',response.read())
         reader.node("service-log-export", dict(target=target,lines=500),403)
         reader.node("service-control", operation(id=target,action="stop"),403)
-        for who, key, status in [(reader,"b",404),(denied,"a",403)]:
+        for who, key, status in [(reader,"a",404),(denied,"b",403)]:
             with raw(who,query+key*64) as response:
                 self.assertEqual(response.status,status)
-        self.assertEqual(calls,["docker:"+"a"*64])
+        self.assertEqual(calls,["docker:"+"b"*64])
         inventory = reader.node("services")["items"]
         for name in ("db","backend","frontend"):
             if name=="frontend":
@@ -1223,7 +1226,22 @@ class Controlled(PanelCase):
                 # The discovery loop sees exit between the old and new process.
                 # This transient sample must not represent a completed restart.
                 observed = "exited"
-                self.owner.node("services", {"refresh":True})
+                pending = self.owner.node("services", {"refresh":True})
+                self.assertFalse(pending["control"])
+                self.assertEqual(pending["version"], 0)
+                self.assertEqual(pending["items"], [])
+                self.assertEqual(pending["warning_presentation"]["key"], "server.services.busy")
+                for source in ("docker", "systemd"):
+                    self.assertFalse(pending["sources"][source]["complete"])
+                during = self.owner.node("projects")[0]
+                self.assertEqual(during["id"], current["id"])
+                self.assertEqual(during["config_version"], current["config_version"])
+                self.assertTrue(during["runtime"]["busy"])
+                self.assertTrue(during["runtime"]["unknown"])
+                self.assertFalse(during["runtime"]["running"])
+                self.assertNotIn("env", during)
+                self.assertNotIn("compose_yaml", during)
+                self.assertNotIn("not-in-reports", json.dumps(during))
                 observed = "running"
                 sent.append(msg["publish"])
                 item["config"].update(publish=msg["publish"], direct_public=msg["direct_public"])
@@ -1241,6 +1259,11 @@ class Controlled(PanelCase):
             current=self.owner.node("projects")[0]
             self.assertTrue(changed["runtime"]["running"])
             self.assertTrue(current["runtime"]["running"])
+            self.assertNotIn("busy", current["runtime"])
+            inventory = self.owner.node("services")
+            self.assertGreater(inventory["version"], 0)
+            self.assertTrue(inventory["sources"]["docker"]["complete"])
+            self.assertTrue(next(row for row in inventory["items"] if row["name"] == "shop")["running"])
             self.assertEqual(current["publish"],port)
             self.assertEqual(current["config_version"],changed["config_version"])
         self.assertEqual(sent,[18083,18084,0])

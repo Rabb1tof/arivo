@@ -31,6 +31,7 @@ const controlled = [
   'ssh-identity-controls',
   'ssh-admin-controls',
   'ssh-protection-controls',
+  'ssh-ports',
   'deployment-review-controls',
   'automation-regression',
   'cleanup-controls',

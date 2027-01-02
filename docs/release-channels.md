@@ -38,12 +38,23 @@ For [API and MCP](automation.md), use the updates area. Request the available ac
 | `release` | `{}` | Current version, channel, nodes and queue |
 | `release-track` | `{"track":"prerelease"}` | Save channel without installation |
 | `check-release` | `{}` | Check selected channel |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.20.0-rc.2","accept_prerelease":true}` | Start only for the selected node and verified version |
-| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.20.0-rc.2","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.20.0-rc.3","accept_prerelease":true}` | Start only for the selected node and verified version |
+| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.20.0-rc.3","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
 
 Substitute the actual checked version and authorized node IDs. Stable releases need no separate prerelease consent. The corresponding MCP operations are `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` and `panel_retry_release`.
 
 For a retry, request `release` again. Use `plan.id`, `plan.generation`, `plan.version` and `plan.track`. Steps are numbered from zero. `server` identifies the server for this step. A queue change blocks the retry before launch.
+
+<a id="переход-на-0200-rc3"></a>
+
+## Upgrade to 0.20.0-rc.3
+
+1. Finish any SSH trial or pending recovery on the selected server. Verify an independent console login and back up your configuration, panel database and app data. For versions before 0.20, review the [image, volume and route precautions](#upgrade-to-0200-rc1).
+2. Select **Prereleases** and check `0.20.0-rc.3`, or use [the installer from this release](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.3) with the existing installation mode. Update the panel first, then each agent and executor. Older servers may show the mismatch without offering a correction. The upgrade keeps existing SSH, Fail2ban and firewall settings.
+3. Check **Servers → SSH access**. Compare the listening port, OpenSSH and Fail2ban on each server. [Review the changes and recovery steps](ssh.md#change-the-ssh-port) before applying a correction. Do not remove your old access until you have verified a fresh sign-in.
+4. Verify [Dashboard access](proxy.md#view-traefik-dashboard) and existing sites on managed Traefik servers. In **Integrations**, check the language and time zone of each recipient. Scheduled times stay the same. Queued notifications retain their text. An upgrade notice can still come from the older panel.
+
+Check `sudo arivo update status` before a binary rollback. The [compatibility limits from rc.1](#upgrade-to-0200-rc1) still apply. Reverting the application does not undo a confirmed SSH port or Fail2ban change. Keep the confirmed settings and check the active listener after any rollback.
 
 <a id="переход-на-0200-rc2"></a>
 

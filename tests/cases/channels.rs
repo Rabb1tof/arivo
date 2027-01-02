@@ -433,7 +433,7 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
             topic,
             format!("test:{topic}"),
             json!(charts),
-            message.clone(),
+            ReportKind::Summary.at(sample.ts, message.clone()),
         )
         .await?;
         assert!(n.drain(&node, &fleet, "discord").await?);
@@ -463,7 +463,7 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
         };
         assert_eq!(
             payload["content"],
-            discord_body(&message.english()).unwrap()
+            discord_body(&format!("{}\n\nOpen Overview → Monitoring to see trends and inspect individual measurements.",message.english())).unwrap()
         );
         assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
         assert!(rx.try_recv().is_err());

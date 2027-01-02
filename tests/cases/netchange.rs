@@ -1,6 +1,42 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+#[tokio::test]
+async fn translate_the_traefik_start_warning_but_preserve_affected_addresses() {
+    let action = Text {
+        key: "server.node_routes.delete",
+        args: json!({"target":"dash.example.org"}),
+    };
+    let warning = Text {
+        key: "server.node_routes.start",
+        args: json!({"action":action}),
+    };
+    let addresses = json!([
+        ":18080",
+        "app.example.org",
+        "dash.example.org",
+        "panel.example.org"
+    ]);
+    for tag in ["en", "ru", "de"] {
+        let language = crate::language::resolve("panel", tag);
+        let mut reply = json!({
+            "summary":warning.english(),"labels":{"summary":warning},"affected":addresses
+        });
+        language
+            .scope(async { present("traefik-plan", &mut reply) })
+            .await;
+        assert_eq!(reply["affected"], addresses);
+        assert!(reply.get("affected_labels").is_none());
+        assert_eq!(reply["summary"], warning.render(language));
+        assert!(
+            reply["summary"]
+                .as_str()
+                .unwrap()
+                .contains(&action.render(language))
+        );
+    }
+}
+
 #[test]
 fn audit_summary_preserves_the_confirmed_change_and_legacy_evidence() {
     let proxy = Text {

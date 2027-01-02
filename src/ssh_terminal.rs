@@ -84,7 +84,9 @@ fn host_key() -> Result<String> {
 }
 
 fn port(raw: &str) -> Result<u16> {
-    let mut list = raw.lines().filter_map(|s| s.strip_prefix("port "));
+    let mut list = raw
+        .lines()
+        .filter_map(|s| crate::ssh_config::directive(s, "port"));
     let port = list
         .next()
         .ok_or(crate::language::Msg("server.ssh.no_port"))?
@@ -97,10 +99,14 @@ fn port(raw: &str) -> Result<u16> {
 }
 
 fn password_login(raw: &str) -> bool {
-    let includes = |line: &str| raw.lines().any(|v| v == line);
-    includes("passwordauthentication yes")
-        && (includes("authenticationmethods any") || includes("authenticationmethods password"))
-        && includes("permitemptypasswords no")
+    let includes = |key: &str, value: &str| {
+        raw.lines()
+            .any(|line| crate::ssh_config::directive(line, key) == Some(value))
+    };
+    includes("passwordauthentication", "yes")
+        && (includes("authenticationmethods", "any")
+            || includes("authenticationmethods", "password"))
+        && includes("permitemptypasswords", "no")
 }
 
 async fn destination(start: &Start) -> Result<u16> {
@@ -557,6 +563,14 @@ mod tests {
         assert!(size(10, 20).is_err());
         assert!(size(300, 200).is_err());
         assert!(port("port 22\nport 2222\n").is_err());
+        assert_eq!(port("Port 2222\n").unwrap(), 2222);
+        assert!(port("port 22\nPort 2222\n").is_err());
+        assert!(password_login(
+            "PasswordAuthentication yes\nAuthenticationMethods any\nPermitEmptyPasswords no"
+        ));
+        assert!(!password_login(
+            "PasswordAuthentication yes\nAuthenticationMethods publickey\nPermitEmptyPasswords no"
+        ));
         assert!(password_login(
             "passwordauthentication yes\nauthenticationmethods any\npermitemptypasswords no"
         ));

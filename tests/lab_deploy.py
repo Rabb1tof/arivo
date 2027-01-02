@@ -316,6 +316,12 @@ def main():
                     break
                 time.sleep(.05)
             assert active and active[0]["target"] == created[2]
+            during = {row["id"]: row for row in p.node("projects")}
+            assert during[created[0]]["config_version"] == current[created[0]]["config_version"]
+            busy = during[created[2]]
+            assert busy["runtime"]["busy"] and busy["runtime"]["unknown"] and not busy["runtime"]["running"]
+            assert busy["runtime"]["release"] == unchanged["runtime"]["release"]
+            assert "env" not in busy and "internal-test-value" not in json.dumps(during)
             blocked = mutate(p, "bind-domains", id=created[0], domains=[], expected=400)
             assert created[2] in blocked["error"] and "deployment" in blocked["error"]
             assert "internal-test-value" not in json.dumps(blocked)

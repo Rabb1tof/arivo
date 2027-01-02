@@ -28,7 +28,24 @@ async fn report(s: &Web, version: &str, checked: i64) -> Result<()> {
     announce_cached(s, "local", &status, &Value::Null).await
 }
 
-fn expected(tag: &str, version: &str) -> String {
+fn event_time(tag: &str, event: &Value) -> String {
+    let ts = event["ts"].as_i64().unwrap();
+    let time = time::OffsetDateTime::from_unix_timestamp(ts).unwrap();
+    let (year, month, day) = (time.year(), time.month() as u8, time.day());
+    let date = if tag == "en" {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        format!("{day:02}.{month:02}.{year:04}")
+    };
+    format!(
+        "{date} {:02}:{:02}:{:02} UTC",
+        time.hour(),
+        time.minute(),
+        time.second()
+    )
+}
+
+fn expected(tag: &str, version: &str, event: &Value) -> String {
     let preview = version.contains("-rc.");
     let (heading, host, review) = match tag {
         "ru" => (
@@ -60,7 +77,15 @@ fn expected(tag: &str, version: &str) -> String {
         ),
         _ => unreachable!(),
     };
-    format!("{heading}\n{host} · 0.18.0 → {version}\n\n{review}")
+    let label = match tag {
+        "ru" => "Обнаружено",
+        "de" => "Erkannt",
+        _ => "Detected",
+    };
+    format!(
+        "{heading}\n{host} · 0.18.0 → {version}\n{label}  {}\n\n{review}",
+        event_time(tag, event)
+    )
 }
 async fn bell(s: &Web) -> Result<Value> {
     let viewer = crate::auth::Grant {
@@ -131,7 +156,7 @@ async fn one_release_keeps_its_identity_across_the_bell_each_subscription_and_re
         let d = sent.iter().find(|r| r["channel"] == id).unwrap();
         assert_eq!(d["event_id"], entry["id"]);
         assert_eq!(d["language"], tag);
-        assert_eq!(d["message"], expected(tag, version));
+        assert_eq!(d["message"], expected(tag, version, entry));
     }
     let email = sent.iter().find(|r| r["channel"] == "mail").unwrap();
     db.run(|db| {
@@ -169,7 +194,7 @@ async fn one_release_keeps_its_identity_across_the_bell_each_subscription_and_re
         assert_eq!(d["event_id"], events[0]["id"]);
         assert_eq!(
             d["message"],
-            expected(if german { "de" } else { "en" }, "2.1.0")
+            expected(if german { "de" } else { "en" }, "2.1.0", &events[0])
         );
     }
     Ok(())
@@ -240,11 +265,130 @@ async fn periods_with_an_exhausted_queue_keep_the_correct_language_and_event() -
     report(&s, "2.5.0", checked).await?;
     let latest = deliveries(&s).await?;
     assert_eq!(latest[0]["language"], "de");
-    assert_eq!(latest[0]["message"], expected("de", "2.5.0"));
+    assert_eq!(latest[0]["message"], expected("de", "2.5.0", &event));
     assert_eq!(latest[0]["event_id"], event["id"]);
     assert_eq!(latest[1]["language"], "ru");
     assert_eq!(latest[1]["state"], "deferred");
     assert_eq!(db.events(Some("update".into()), 20).await?, [event]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_announcements_use_only_the_original_matching_journal_entry() -> Result<()> {
+    let (_dir, s, _socket) = fixture().await?;
+    let db = &s.node.db;
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true}},
+        "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+    )
+    .await?;
+    let first = now() - 100;
+    for (index, case) in [
+        "original",
+        "legacy",
+        "expired",
+        "different-page",
+        "different-version",
+        "different-target",
+        "wrong-kind",
+        "invalid-date",
+        "damaged",
+        "invalid-utf8",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = format!("2.6.{index}");
+        db.run(|db| {
+            for _ in 0..64 {
+                assert!(crate::notify::enqueue_update(
+                    db, "local", "mail", "earlier"
+                )?);
+            }
+            Ok(())
+        })
+        .await?;
+        let checked = first + index as i64 * 2;
+        report(&s, &version, checked).await?;
+        let mut receipt = db
+            .load::<Value>("pending-release:panel-update-alert")
+            .await?
+            .unwrap();
+        let id = receipt["event_id"].as_i64().unwrap();
+        if case == "legacy" {
+            receipt.as_object_mut().unwrap().remove("event_id");
+            db.save("pending-release:panel-update-alert", &receipt)
+                .await?;
+        }
+        // A fixed earlier instant separates detection, recheck and enqueue
+        // without relying on elapsed wall time between test calls.
+        db.run(move |db| {
+            assert_eq!(db.execute("UPDATE events SET ts=1798877864 WHERE id=?",[id])?,1);
+            match case {
+                "expired" => { db.execute("DELETE FROM events WHERE id=?",[id])?; },
+                "different-page" => { db.execute("UPDATE event_text SET meta=json_set(meta,'$.destination','templates') WHERE event_id=?",[id])?; },
+                "different-version" => { db.execute("UPDATE event_text SET meta=json_set(meta,'$.presentation.args.version','unrelated') WHERE event_id=?",[id])?; },
+                "different-target" => { db.execute("UPDATE events SET target='another-node' WHERE id=?",[id])?; },
+                "wrong-kind" => { db.execute("UPDATE events SET kind='deploy' WHERE id=?",[id])?; },
+                "invalid-date" => { db.execute("UPDATE events SET ts=0 WHERE id=?",[id])?; },
+                "damaged" => { db.execute("UPDATE event_text SET meta='bad' WHERE event_id=?",[id])?; },
+                "invalid-utf8" => { db.execute("UPDATE event_text SET meta=CAST(X'FF' AS TEXT) WHERE event_id=?",[id])?; },
+                _ => {}
+            }
+            db.execute("UPDATE deliveries SET state='sent' WHERE state='waiting'", [])?;
+            Ok(())
+        }).await?;
+        let revision = channels(&s).await?["channels"]["mail"]["language_revision"].clone();
+        s.notify
+            .call(
+                &s.node,
+                "channel-set",
+                json!({"channel":"mail","config":{
+            "language":"ru","timezone":"Europe/Moscow","language_revision":revision}}),
+            )
+            .await?;
+        report(&s, &version, checked + 1).await?;
+        let queued = deliveries(&s).await?;
+        let line = if case == "original" {
+            "\nОбнаружено  02.01.2027 11:17:44 · Europe/Moscow (UTC+03:00)"
+        } else {
+            ""
+        };
+        assert_eq!(
+            queued[0]["message"],
+            format!(
+                "Доступна стабильная версия Arivo {version}\nПанель на demo.example · 0.18.0 → {version}{line}\n\nОткройте «Обзор → Быстрые действия → Обновить Arivo». Установка требует подтверждения."
+            ),
+            "{case}"
+        );
+        assert_eq!(
+            queued[0]["event_id"].as_i64(),
+            (case != "legacy").then_some(id)
+        );
+        assert_eq!(
+            queued
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["state"] == "waiting")
+                .count(),
+            1
+        );
+        assert!(
+            db.load::<Value>("pending-release:panel-update-alert")
+                .await?
+                .is_none()
+        );
+        db.run(|db| {
+            db.execute(
+                "UPDATE deliveries SET state='sent' WHERE state='waiting'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -269,7 +413,8 @@ async fn waiting_for_space_does_not_offer_an_already_updated_panel() -> Result<(
     .await?;
     report(&s, "2.5.0", now() - 1).await?;
     let before = deliveries(&s).await?;
-    assert_eq!(before[0]["message"], expected("en", "2.5.0"));
+    let event = db.events(Some("update".into()), 1).await?.remove(0);
+    assert_eq!(before[0]["message"], expected("en", "2.5.0", &event));
     db.run(|db| {
         db.execute(
             "UPDATE deliveries SET state='sent' WHERE message='earlier'",
@@ -288,7 +433,10 @@ async fn waiting_for_space_does_not_offer_an_already_updated_panel() -> Result<(
     assert_eq!(after[1], before[0]);
     assert_eq!(
         after[0]["message"],
-        "Stable Arivo release 2.5.0 available\nPanel on demo.example · Update available for connected agents\n\nOpen Overview → Quick actions → Update Arivo. Installation requires confirmation."
+        format!(
+            "Stable Arivo release 2.5.0 available\nPanel on demo.example · Update available for connected agents\nDetected  {}\n\nOpen Overview → Quick actions → Update Arivo. Installation requires confirmation.",
+            event_time("en", &event)
+        )
     );
     Ok(())
 }
@@ -334,6 +482,7 @@ async fn agent_only_release_waits_for_a_selectable_target_and_keeps_remote_detai
     let sent = deliveries(&s).await?;
     let rows = sent.as_array().unwrap();
     assert_eq!(rows.len(), 3);
+    let event = db.events(Some("update".into()), 1).await?.remove(0);
     for (tag, line) in [
         (
             "en",
@@ -349,7 +498,7 @@ async fn agent_only_release_waits_for_a_selectable_target_and_keeps_remote_detai
         ),
     ] {
         let row = rows.iter().find(|r| r["language"] == tag).unwrap();
-        let body = expected(tag, "2.5.0");
+        let body = expected(tag, "2.5.0", &event);
         assert_eq!(
             row["message"],
             body.replace(body.lines().nth(1).unwrap(), line)
@@ -388,7 +537,10 @@ async fn a_full_destination_keeps_the_original_catalog_count_until_it_can_enqueu
     let initial = deliveries(&s).await?;
     assert_eq!(
         initial[0]["message"],
-        "Доступен каталог шаблонов Winter · ÄÖÜ · 2 изменения\ndemo.example · редакция каталога 29\nСреди изменений — one, two\nВ разделе «Проекты → Шаблоны» нажмите «Доступен новый каталог»."
+        format!(
+            "Доступен каталог шаблонов Winter · ÄÖÜ · 2 изменения\ndemo.example · редакция каталога 29\nОбнаружено  {}\nСреди изменений — one, two\nВ разделе «Проекты → Шаблоны» нажмите «Доступен новый каталог».",
+            event_time("ru", &event)
+        )
     );
     assert_eq!(initial[0]["event_id"], event["id"]);
     select(&s, "mail", "de").await?;
@@ -405,7 +557,10 @@ async fn a_full_destination_keeps_the_original_catalog_count_until_it_can_enqueu
     let after = deliveries(&s).await?;
     assert_eq!(
         after[0]["message"],
-        "Vorlagenkatalog Winter · ÄÖÜ verfügbar · 2 Änderungen\ndemo.example · Katalogrevision 29\nÄnderungen unter anderem an one, two\nWählen Sie unter „Projekte → Vorlagen“ die Option „Neuer Katalog verfügbar“."
+        format!(
+            "Vorlagenkatalog Winter · ÄÖÜ verfügbar · 2 Änderungen\ndemo.example · Katalogrevision 29\nErkannt  {}\nÄnderungen unter anderem an one, two\nWählen Sie unter „Projekte → Vorlagen“ die Option „Neuer Katalog verfügbar“.",
+            event_time("de", &event)
+        )
     );
     assert_eq!(after[0]["language"], "de");
     assert_eq!(after[0]["event_id"], event["id"]);
@@ -470,7 +625,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
                 "telegram" => {
                     assert_eq!(path, "/botfixture/sendMessage");
                     assert_eq!(body["chat_id"], "12345");
-                    assert_eq!(body["text"], expected("de", version));
+                    assert_eq!(body["text"], expected("de", version, &event));
                     assert!(body.get("parse_mode").is_none());
                     assert_eq!(body["link_preview_options"]["is_disabled"], true);
                     assert!(body.get("reply_markup").is_none());
@@ -480,7 +635,8 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
                     assert_eq!(
                         body["content"],
                         format!(
-                            "**Arivo prerelease {version} available**\nPanel on demo.example · 0.18.0 → {version}\n\n**Open Overview → Quick actions → Update Arivo. Installation requires confirmation.**"
+                            "**Arivo prerelease {version} available**\nPanel on demo.example · 0.18.0 → {version}\nDetected  **{}**\n\n**Open Overview → Quick actions → Update Arivo. Installation requires confirmation.**",
+                            event_time("en", &event)
                         )
                     );
                     assert_eq!(body["allowed_mentions"]["parse"], json!([]));
@@ -493,7 +649,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
                     );
                     assert_eq!(
                         body,
-                        json!({"message":expected("de", version),"source":"Arivo","ts":letter["ts"]})
+                        json!({"message":expected("de", version,&event),"source":"Arivo","ts":letter["ts"]})
                     );
                 }
             }
@@ -501,7 +657,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
         let letter = batch.iter().find(|row| row["channel"] == "mail").unwrap();
         assert_eq!(letter["event_id"], event["id"]);
         if i == 0 {
-            assert_eq!(letter["message"], expected("ru", "2.1.0-rc.3"));
+            assert_eq!(letter["message"], expected("ru", "2.1.0-rc.3", &event));
             assert_eq!(letter["language"], "ru");
             s.notify
                 .local_email_delivery(&s.node, &s.fleet, letter, false)
@@ -529,7 +685,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
             })
             .await?;
         } else {
-            assert_eq!(letter["message"], expected("en", "2.1.0-rc.4"));
+            assert_eq!(letter["message"], expected("en", "2.1.0-rc.4", &event));
             assert_eq!(letter["language"], "en");
         }
         s.notify
@@ -579,7 +735,8 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
         .await?;
     let (path, _, body) = timeout(Duration::from_secs(3), rx.recv()).await?.unwrap();
     assert_eq!(path, "/botfixture/sendMessage");
-    let review = expected("ru", version).replace(
+    let event = db.events(Some("update".into()), 1).await?.remove(0);
+    let review = expected("ru", version, &event).replace(
         "\n\n",
         &format!(
             "\n\nЧто нового\n• {}\n• {}\n\n",
@@ -592,8 +749,10 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
     assert!(body.get("reply_markup").is_none() && body.get("parse_mode").is_none());
     assert_eq!(body["link_preview_options"]["is_disabled"], true);
     let text = field(&body, "text").encode_utf16().collect::<Vec<_>>();
+    let stamp = event_time("ru", &event);
     for (entity, value) in body["entities"].as_array().unwrap().iter().zip([
         "Доступен предрелиз Arivo 0.19.0-rc.1",
+        &stamp,
         "Что нового",
         "Откройте «Обзор → Быстрые действия → Обновить Arivo». Установка требует подтверждения.",
     ]) {
@@ -602,7 +761,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
         assert_eq!(entity["type"], "bold");
         assert_eq!(String::from_utf16(&text[start..end])?, value);
     }
-    assert_eq!(body["entities"].as_array().unwrap().len(), 3);
+    assert_eq!(body["entities"].as_array().unwrap().len(), 4);
     assert_eq!(deliveries(&s).await?.as_array().unwrap().len(), 12);
     s.notify
         .local_http_delivery(&s.node, &s.fleet, "discord", &base)
@@ -626,7 +785,7 @@ async fn the_same_worker_announcement_reaches_four_local_transports_and_survives
         if channel == "telegram" {
             assert!(field(&body, "text").contains(marker));
             assert!(body.get("parse_mode").is_none());
-            assert_eq!(body["entities"].as_array().unwrap().len(), 3);
+            assert_eq!(body["entities"].as_array().unwrap().len(), 4);
         } else {
             assert_eq!(body["allowed_mentions"]["parse"], json!([]));
             assert!(field(&body, "content").contains(r"📦 \<b\>\*tag\*\</b\> @everyone \<@123\>"));
@@ -740,13 +899,25 @@ async fn damaged_or_unrelated_metadata_cannot_replace_the_original_record() -> R
     let entry = s.node.db.events(Some("update".into()), 1).await?.remove(0);
     for meta in [
         "invalid",
+        "invalid-utf8",
+        r#"{"destination":"\ud800"}"#,
         r#"{"destination":"panel","presentation":45}"#,
         r#"{"presentation":{"key":"updates.arivo_release","args":[]}}"#,
     ] {
         s.node
             .db
             .run(move |db| {
-                db.execute("UPDATE event_text SET meta=?", [meta])?;
+                if meta == "invalid-utf8" {
+                    db.execute(
+                        "UPDATE event_text SET meta=CAST(?1 AS TEXT)",
+                        [
+                            b"{\"destination\":\"templates\",\"private\":\"fixture-\xff\"}"
+                                .as_slice(),
+                        ],
+                    )?;
+                } else {
+                    db.execute("UPDATE event_text SET meta=?", [meta])?;
+                }
                 Ok(())
             })
             .await?;
@@ -760,6 +931,10 @@ async fn damaged_or_unrelated_metadata_cannot_replace_the_original_record() -> R
         let inbox = bell(&s).await?;
         assert_eq!(inbox["items"][0]["title"], entry["message"]);
         assert!(inbox["items"][0]["presentation"].is_null());
+        if matches!(meta, "invalid-utf8" | r#"{"destination":"\ud800"}"#) {
+            assert!(!inbox.to_string().contains("fixture-"));
+            assert_eq!(inbox["items"][0]["destination"], "updates");
+        }
     }
     Ok(())
 }

@@ -2,12 +2,12 @@
 
 <!-- arivo-languages -->
 [English](README.md) · **Русский**
-<!-- source-sha256: 21375418be9df7e9fe1ff13fd926499215ea95c8d6ea2007c32740bff688ea8d translation-sha256: e524548b6725693c867bc8774e80904def03e550dae6ea4ccfa16e106a214510 -->
+<!-- source-sha256: 5509e258e12ec3fdfeab38b0ffdebb0956bbeae79c4936440d008a847dbfe9e4 translation-sha256: aa33d7580b5905d5c3348a56e6101c7587c5edc346651e1f44a6059e015f1822 -->
 <!-- /arivo-languages -->
 
 [На главную](../README.ru.md) · [Что изменилось](../CHANGELOG.ru.md) · [План разработки](roadmap.ru.md) · [Выпуски](https://github.com/Rabb1tof/arivo/releases)
 
-Руководства описывают **предрелиз 0.20.0-rc.2**. [Порядок обновления и ограничения отката](release-channels.ru.md#переход-на-0200-rc2). Документацию установленной версии можно открыть на GitHub по её тегу. Номер сборки виден в меню **О панели**.
+Руководства описывают **предрелиз 0.20.0-rc.3**. [Порядок обновления и ограничения отката](release-channels.ru.md#переход-на-0200-rc3). Документацию установленной версии можно открыть на GitHub по её тегу. Номер сборки виден в меню **О панели**.
 
 [Выбор языка панели, уведомлений и команд](languages.ru.md) · [Как добавить язык](add-language.ru.md)
 
@@ -54,7 +54,7 @@
 
 ## Для разработчиков
 
-[Сборка](development.ru.md) · [Карта тестов](../tests/README.ru.md) · [Стенд прокси](proxy-testing.ru.md) · [Тестовые сертификаты ACME](proxy-acme.ru.md) · [Переход на 0.20.0-rc.2](release-channels.ru.md#переход-на-0200-rc2) · [Переход на 0.19.0-rc.1](review-0.19-rc1.ru.md) · [Переход на 0.18.1-rc.2](review-0.18.1-rc2.ru.md) · [Переход на 0.18.1-rc.1](review-0.18.1.ru.md) · [Переход на 0.18.0-rc.2](review-0.18-rc2.ru.md) · [Проверки 0.18.0-rc.1](review-0.18.ru.md) · [Ревью 0.17](review-0.17.ru.md) · [План по версиям](roadmap.ru.md)
+[Сборка](development.ru.md) · [Карта тестов](../tests/README.ru.md) · [Стенд прокси](proxy-testing.ru.md) · [Тестовые сертификаты ACME](proxy-acme.ru.md) · [Переход на 0.20.0-rc.3](release-channels.ru.md#переход-на-0200-rc3) · [Переход на 0.19.0-rc.1](review-0.19-rc1.ru.md) · [Переход на 0.18.1-rc.2](review-0.18.1-rc2.ru.md) · [Переход на 0.18.1-rc.1](review-0.18.1.ru.md) · [Переход на 0.18.0-rc.2](review-0.18-rc2.ru.md) · [Проверки 0.18.0-rc.1](review-0.18.ru.md) · [Ревью 0.17](review-0.17.ru.md) · [План по версиям](roadmap.ru.md)
 
 [Участие в проекте](../CONTRIBUTING.ru.md) · [Сообщить об уязвимости](../SECURITY.ru.md) · [Задачи и ревью](agent-workflow.ru.md) · [Тексты интерфейса](ux-writing.ru.md) · [Безопасные операции](safe-operations.ru.md) · [CI и время проверок](testing-ci.ru.md)
 

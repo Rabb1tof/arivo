@@ -1,13 +1,12 @@
 import { displayFields, phrase, joinText, MessageError } from './language.js';
 import { serverWallTime, number } from './format.js';
-// Read Fail2ban only when the owner opens SSH protection. A prepared
-// change belongs to this page, this server and one short-lived confirmation.
+import { canCorrect, protectionChange, readStatus, sshPort, syncReason } from './ssh-ports.js';
 import {
   $,
   html,
   on,
   button,
-  card,
+  close,
   dialog,
   facts,
   field,
@@ -15,8 +14,8 @@ import {
   stamp,
   toast,
 } from './components.js';
-import { call, panel, mutate, state } from './client.js';
-import { alertAccess, configureAlerts } from './ssh-alerts.js';
+import { call, panel, mutate } from './client.js';
+import { configureAlerts } from './ssh-alerts.js';
 import {
   current,
   active,
@@ -38,29 +37,9 @@ const actions = {
   ban: phrase('jail.block'),
   unban: phrase('jail.lift'),
   rule: phrase('jail.tighten'),
+  'sync-port': phrase('ssh_ports.correct'),
 };
 const pageSize = 10;
-
-export function protection(ctx) {
-  if (!ctx?.owner) return '';
-  const reason = alertAccess(state.nodes.find((n) => n.id === ctx.node));
-  if (!permitted(ctx, 'ssh-protection') || reason)
-    return card(
-      phrase('jail.protection'),
-      html`<p class="break">${ctx.server} · ${reason || phrase('jail.permissions')}</p>`,
-    );
-  return card(
-    phrase('grant.ssh_protection'),
-    html`<div class="col">
-      <small>${phrase('jail.intro')}</small>
-      <div class="actions">
-        ${button('ssh-protection-open', phrase('jail.open'), { symbol: 'security' })}
-        ${button('ssh-alert-direct', phrase('ssh_alert.title'), { symbol: 'alerts', disabled: !secure() })}
-      </div>
-      ${!secure() ? html`<small class="gold">${phrase('jail.https_settings')}</small>` : ''}
-    </div>`,
-  );
-}
 
 function context(el) {
   const view = forms.get(el.closest('[data-ssh-protection]'));
@@ -73,7 +52,7 @@ function context(el) {
 async function load(ctx, el) {
   const wasDialog = !!el.closest('dialog');
   const [status, alerts] = await Promise.all([
-    call('ssh-protection', {}, ctx.signal, ctx.node),
+    readStatus(ctx),
     panel('ssh-alerts', { node: ctx.node }, ctx.signal),
   ]);
   if (!active(ctx) || !el.isConnected || (wasDialog ? !open(ctx, el) : $('#modal').open)) return;
@@ -88,23 +67,21 @@ function show(view, offset) {
   const ports = s.ssh_ports;
   const legacyMismatch =
     !ports && r?.port && ctx.config?.settings?.port && r.port !== ctx.config.settings.port;
-  const canLift = known && (s.can_unban ?? s.writable) && s.rules && secure();
+  const recovering = s.protection_recovery || ctx.config?.protection_recovery;
+  const canLift = !recovering && known && (s.can_unban ?? s.writable) && s.rules && secure();
   const configured =
     ports?.configured?.join(', ') ||
     (!ports && ctx.config?.settings?.port) ||
     phrase('jail.unverified');
-  const suggested =
-    ports?.listening?.length === 1 &&
-    ports.configured?.length === 1 &&
-    ports.configured[0] === ports.listening[0] &&
-    Number.isInteger(ports.listening[0]) &&
-    ports.listening[0] > 0 &&
-    ports.listening[0] <= 65535
-      ? ports.listening[0]
-      : null;
+  const suggested = sshPort(ports);
+  const correct = canCorrect(ctx, s);
   // A legacy writable jail says nothing about the live SSH listener.
   const matched =
-    s.port_status === 'match' && suggested !== null && suggested === r?.port && !ports.issue;
+    !recovering &&
+    s.port_status === 'match' &&
+    suggested !== null &&
+    suggested === r?.port &&
+    !ports.issue;
   const canWrite = known && s.writable && s.rules && secure() && matched;
   const unknown = phrase('state.no_data');
   const seconds = (value) => (value == null ? unknown : phrase('jobs.seconds', { seconds: value }));
@@ -114,7 +91,7 @@ function show(view, offset) {
     phrase('jail.title', { server: ctx.server }),
     html`<div class="col" data-ssh-protection>
       ${s.port_status === 'mismatch' ? html`<strong class="bad" role="status">${phrase('jail.mismatch')}</strong>` : ''}
-      ${!matched && s.port_status !== 'mismatch' && (r?.port || s.port_status === 'unknown') ? html`<strong class="gold" role="status">${phrase('jail.unknown')}</strong>` : ''}
+      ${!recovering && !matched && s.port_status !== 'mismatch' && (r?.port || s.port_status === 'unknown') ? html`<strong class="gold" role="status">${phrase('jail.unknown')}</strong>` : ''}
       ${facts([
         [
           'Fail2ban',
@@ -168,15 +145,18 @@ function show(view, offset) {
       }
       ${!secure() ? html`<small class="gold">${phrase('jail.https')}</small>` : ''}
       <div class="actions">
+        ${correct ? button('ssh-protection-correct', s.port_sync.preliminary ? phrase('ssh_ports.preview') : actions['sync-port'], { kind: 'primary' }) : ''}
         ${button('ssh-protection-reload', phrase('action.refresh'), { symbol: 'rotate' })}
         ${secure() ? button('ssh-alert-edit', phrase('ssh_alert.title'), { symbol: 'settings' }) : ''}
       </div>
+      ${correct && s.port_sync.preliminary ? html`<small>${phrase('ssh_ports.verify_rule')}</small>` : ''}
       ${r?.service_name ? html`<small>${phrase('jail.service', { port: String(r.port) })}</small>` : ''}
       ${matched ? html`<small>${phrase('jail.match')}</small>` : ''}
       ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? joinText(phrase('jail.mismatch_legacy'), ' ') : ''}${phrase('jail.upgrade')}</p>` : ''}
-      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${displayFields(s, 'reason').reason}</p>` : ''}
+      ${s.reason && !correct ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${displayFields(s, 'reason').reason}</p>` : ''}
+      ${!recovering && s.port_status === 'mismatch' && !correct && s.port_sync ? html`<small class="break">${syncReason(ctx, s) || phrase('ssh_ports.unconfirmed')}</small>` : ''}
       ${
-        s.port_status === 'mismatch'
+        !recovering && s.port_status === 'mismatch' && !correct && !s.port_sync
           ? html`<div class="col tight break">
               ${
                 suggested
@@ -258,6 +238,93 @@ on('ssh-alert-edit', (_, el) => {
   return configureAlerts(ctx.node, el, (f) => load(ctx, f), alerts);
 });
 on('ssh-alert-direct', (_, el) => configureAlerts(current().node, el));
+
+// Changing only the jail never accepts a user-supplied target port. The
+// executor derives it from the listener again and binds it to this plan.
+async function correctPort(ctx, el, status) {
+  requireHttps();
+  if (!canCorrect(ctx, status)) throw new MessageError(phrase('sshd.changed'));
+  const inside = !!el.closest('dialog');
+  const request = { action: 'sync-port' };
+  const sync = status.port_sync;
+  const plan = await call('ssh-protection-plan', request, ctx.signal, ctx.node);
+  if (!active(ctx) || !el.isConnected || (inside ? !open(ctx, el) : $('#modal').open)) return;
+  const agrees = (row) =>
+    row?.action === request.action &&
+    row.jail === 'sshd' &&
+    row.port === sync.target &&
+    row.before === sync.current &&
+    row.source === sync.source &&
+    row.method === sync.action &&
+    Number.isSafeInteger(row.prepared) &&
+    row.prepared === plan.prepared &&
+    typeof row.plan === 'string' &&
+    !!row.plan &&
+    row.plan === plan.plan;
+  if (ctx.protection !== status || !agrees(plan) || !plan.impact)
+    throw new MessageError(phrase('sshd.changed'));
+  let submitted = false;
+  step(
+    ctx,
+    actions[request.action],
+    html`
+      ${protectionChange({ ...plan, action: plan.method })}
+      <p>${displayFields(plan, 'impact').impact}</p>
+      <small>${phrase('jail.plan')}</small>
+      <label class="row ssh-check">
+        <input type="checkbox" name="verified" required />
+        ${phrase('jail.verified')}
+      </label>
+    `,
+    actions[request.action],
+    async (data, f) => {
+      if (!data.verified || !open(ctx, f) || submitted) return;
+      submitted = true;
+      let accepted = false;
+      try {
+        const receipt = await mutate(
+          'ssh-protection-apply',
+          {
+            ...request,
+            plan: plan.plan,
+            prepared: plan.prepared,
+            verified_access: true,
+            confirm: true,
+          },
+          ctx.node,
+        );
+        accepted = receipt.applied === true && agrees(receipt);
+      } catch (e) {
+        if (e.status && e.status < 500 && !e.unknownOutcome) {
+          if (open(ctx, f)) close();
+          if (active(ctx)) readStatus(ctx).catch(() => {});
+          throw e;
+        }
+      }
+      if (!active(ctx)) return;
+      // Do not retry an uncertain write. A subsequent status alone does
+      // not prove that this particular operation committed.
+      if (open(ctx, f)) close();
+      const after = await readStatus(ctx).catch(() => null);
+      if (!active(ctx)) return;
+      const matched =
+        !after?.protection_recovery &&
+        after?.port_status === 'match' &&
+        sshPort(after.ssh_ports) === plan.port &&
+        after.rules?.port === plan.port &&
+        after.rules.action === plan.method;
+      toast(phrase(accepted && matched ? 'jail.applied' : 'ssh_ports.reconcile'));
+    },
+  );
+}
+on('ssh-protection-fix', (_, el) => {
+  const ctx = current();
+  return correctPort(ctx, el, ctx.protection);
+});
+on('ssh-protection-correct', (_, el) => {
+  const { ctx, status } = context(el);
+  return correctPort(ctx, el, status);
+});
 
 async function preview(ctx, el, request) {
   requireHttps();

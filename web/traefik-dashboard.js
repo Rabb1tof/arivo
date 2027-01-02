@@ -1,17 +1,4 @@
-import {
-  $,
-  html,
-  paint,
-  form,
-  onForm,
-  on,
-  button,
-  card,
-  dialog,
-  close,
-  toast,
-  empty,
-} from './components.js';
+import { $, html, form, onForm, on, button, card, dialog, close, toast } from './components.js';
 import {
   state,
   call,
@@ -20,13 +7,17 @@ import {
   requestId,
   responseError,
   signedIn,
+  canResumeTab,
 } from './client.js';
 import { pendingReceipt, rememberReceipt } from './node-routes.js';
 import { accessNode, accessIssue, accessNote } from './server-access.js';
-import { phrase, MessageError, errorText } from './language.js';
+import { displayFields, phrase, MessageError, errorText } from './language.js';
 import { nodeName } from './targets.js';
 
 const controls = new WeakMap();
+const siteKey = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const hostName =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const owner = () => !state.member || state.access?.role === 'owner';
 const current = (node) => signedIn() && node === state.node && accessNode(node)?.online === true;
 
@@ -42,14 +33,28 @@ export function dashboardControls(info, node) {
   const active = info.dashboard && info.running && !info.pending && !pending;
   const reason = edit && accessIssue('network', { node: accessNode(node) });
   const host = info.panel_domain;
-  const link =
-    typeof host === 'string' && /^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$/i.test(host)
-      ? 'https://' + host + '/#traefik-dashboard/' + encodeURIComponent(node)
-      : '';
+  const sites =
+    node === 'local' && active && hostName.test(host)
+      ? (info.rules || []).filter(
+          (r) =>
+            r.reachable &&
+            r.rule?.kind === 'dashboard' &&
+            r.enabled &&
+            hostName.test(r.rule.host) &&
+            r.rule.host !== host &&
+            siteKey.test(r.id),
+        )
+      : [];
+  const links = sites.length
+    ? sites.map((r) => 'https://' + r.rule.host + '/')
+    : hostName.test(host)
+      ? ['https://' + host + '/traefik.html#' + encodeURIComponent(node)]
+      : [];
   return card(
     phrase('dashboard.title'),
     html`<div class="col tight">
       <small>${phrase('dashboard.description')}</small>
+      ${info.dashboard_reason ? html`<small class="gold break" role="status">${displayFields(info, 'dashboard_reason').dashboard_reason}</small>` : ''}
       <div class="actions">
         <button
           type="button"
@@ -89,11 +94,14 @@ export function dashboardControls(info, node) {
                 : ''
       }
       ${
-        active && link
-          ? html`<div class="row wrap">
-              <code class="break">${link}</code>
-              ${button('dashboard-copy', phrase('action.copy'), { id: link })}
-            </div>`
+        active
+          ? links.map(
+              (link) =>
+                html`<div class="row wrap">
+                  <a class="break" data-dashboard-link href="${link}" rel="noreferrer">${link}</a>
+                  ${button('dashboard-copy', phrase('action.copy'), { id: link })}
+                </div>`,
+            )
           : ''
       }
     </div>`,
@@ -231,128 +239,86 @@ on('dashboard-ack', (node) => {
 
 export async function dashboardPage(signal) {
   const node = state.id;
-  if (!current(node) || location.hash !== '#traefik-dashboard/' + encodeURIComponent(node))
+  const site = state.tab;
+  const valid =
+    current(node) &&
+    /^[a-zA-Z0-9_-]{1,64}$/.test(node) &&
+    (!site || (node === 'local' && siteKey.test(site))) &&
+    location.hash === '#traefik-dashboard/' + node + (site ? '/' + site : '');
+  if (!valid) throw new MessageError(phrase('dashboard.denied'));
+  const { languageBeforeRedirect, languagePicker } = await import('./language-picker.js');
+  if (!(await languageBeforeRedirect(signal))) {
+    return {
+      view: card(
+        phrase('language.display'),
+        html`<div class="col">
+          ${languagePicker('profile')}
+          <div class="actions">
+            ${button('retry', phrase('dashboard.open'), { symbol: 'external' })}
+          </div>
+        </div>`,
+      ),
+    };
+  }
+  signal.throwIfAborted();
+  if (!current(node) || site !== state.tab || node !== state.id)
     throw new MessageError(phrase('dashboard.denied'));
-  const link = new AbortController();
-  const request = (body) => {
-    const deadline = AbortSignal.timeout(16000);
-    return call('traefik-dashboard', body, AbortSignal.any([signal, link.signal, deadline]), node);
-  };
-  const check = async () => {
-    const status = await request({ resource: 'status' });
-    if (status?.dashboard !== true) throw new MessageError(phrase('dashboard.denied'));
-  };
-  await check();
+  if (!site) {
+    // A login without sessionStorage must stay in the current document.
+    if (!canResumeTab()) return temporaryPage(node, signal);
+    return {
+      view: html`<p role="status">${phrase('dashboard.loading')}</p>`,
+      mount() {
+        location.replace('/traefik.html#' + node);
+      },
+    };
+  }
+  const { code } = await call(
+    'traefik-dashboard',
+    { resource: 'authorize', id: site },
+    signal,
+    node,
+  );
+  if (!current(node) || typeof code !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(code))
+    throw new MessageError(phrase('dashboard.denied'));
   return {
-    view: html`<section class="card pad col">
-      <div class="spread wrap">
-        <strong class="break">${nodeName(accessNode(node))}</strong>
-        ${button('go', phrase('navigation.proxy'), { id: 'proxy' })}
-      </div>
-      <small>${phrase('dashboard.private')}</small>
-      <div id="dashboard-host"><span role="status">${phrase('dashboard.loading')}</span></div>
-    </section>`,
+    view: html`<p role="status">${phrase('dashboard.loading')}</p>`,
     mount() {
-      const host = $('#dashboard-host');
-      const channel = new MessageChannel();
-      const port = channel.port1;
-      const waiting = [];
-      let inflight = 0;
-      const active = () =>
-        !signal.aborted && !link.signal.aborted && host.isConnected && current(node);
-      const end = (e) => {
-        if (link.signal.aborted) return;
-        link.abort();
-        clearTimeout(startup);
-        clearInterval(timer);
-        waiting.length = 0;
-        port.close();
-        channel.port2.close();
-        host.hidden = false;
-        host.replaceChildren();
-        if (e && host.isConnected && !signal.aborted)
-          paint(host, html`${empty(errorText(e), button('retry', phrase('action.retry')))}`);
-      };
-      const fail = () => end(new MessageError(phrase('dashboard.denied')));
-      const startup = setTimeout(fail, 25000);
-      const timer = setInterval(() => {
-        if (active()) void check().catch(end);
-        else end();
-      }, 10000);
-      signal.addEventListener('abort', () => end(), { once: true });
-      window.addEventListener('session-ended', () => end(), { signal: link.signal });
-      window.addEventListener('pagehide', () => end(), { signal: link.signal });
-      document.addEventListener(
-        'visibilitychange',
-        () => {
-          if (document.hidden) host.hidden = true;
-          else if (active()) {
-            void check()
-              .then(() => {
-                if (active() && !document.hidden) host.hidden = false;
-              })
-              .catch(end);
-          }
+      // Only a short-lived navigation code crosses the form boundary.
+      // The panel session, route destination and query never enter the URL.
+      const relay = document.createElement('form');
+      relay.method = 'post';
+      relay.action = '/traefik-launch';
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = 'code';
+      input.value = code;
+      relay.append(input);
+      document.body.append(relay);
+      history.replaceState(null, '', '#proxy');
+      relay.submit();
+    },
+  };
+}
+
+async function temporaryPage(node, signal) {
+  const { showDashboard } = await import('./traefik-view.js');
+  const read = (body, requestSignal) => call('traefik-dashboard', body, requestSignal, node);
+  return {
+    view: html`<section id="dashboard-host" class="dashboard-only"></section>`,
+    mount() {
+      showDashboard(
+        $('#dashboard-host'),
+        {
+          title: String(phrase('dashboard.title')),
+          loading: String(phrase('dashboard.loading')),
+          denied: String(phrase('dashboard.denied')),
+          retry: String(phrase('action.retry')),
         },
-        { signal: link.signal },
+        read,
+        () => go('traefik-dashboard', node),
+        signal,
       );
-      const pump = () => {
-        while (active() && waiting.length && inflight < 3) {
-          const { id, path } = waiting.shift();
-          inflight++;
-          request({ resource: 'api', path })
-            .then((reply) => {
-              if (active())
-                port.postMessage({ id, body: reply.data, next: reply.next, status: 200 });
-            })
-            .catch(end)
-            .finally(() => {
-              inflight--;
-              pump();
-            });
-        }
-      };
-      port.onmessage = ({ data }) => {
-        if (!active()) return;
-        if (data?.ready === true) {
-          clearTimeout(startup);
-          return;
-        }
-        if (
-          !Number.isSafeInteger(data?.id) ||
-          typeof data?.path !== 'string' ||
-          !data.path.startsWith('/api/') ||
-          data.path.length > 1024 ||
-          waiting.length >= 256
-        )
-          return fail();
-        waiting.push({ id: data.id, path: data.path });
-        pump();
-      };
-      request({ resource: 'script' })
-        .then(({ script }) => {
-          if (!active()) return;
-          const code = Uint8Array.from(atob(script), (ch) => ch.charCodeAt(0));
-          const frame = document.createElement('iframe');
-          frame.id = 'traefik-dashboard';
-          frame.title = String(phrase('dashboard.title'));
-          frame.setAttribute('sandbox', 'allow-scripts');
-          frame.referrerPolicy = 'no-referrer';
-          frame.style.cssText = 'display:block;width:100%;height:72vh;border:0;border-radius:10px';
-          frame.addEventListener(
-            'load',
-            () => {
-              // A sandboxed frame has an opaque origin. Transfer only the
-              // official script and this read-only port to this exact frame.
-              if (active())
-                frame.contentWindow.postMessage(code.buffer, '*', [channel.port2, code.buffer]);
-            },
-            { once: true },
-          );
-          frame.src = '/traefik-frame';
-          host.replaceChildren(frame);
-        })
-        .catch(fail);
     },
   };
 }

@@ -29,6 +29,14 @@ struct Policy {
     keep_direct: bool,
 }
 
+// Links in durable notifications must come from the committed primary
+// domain. A pending domain, request Host or node label is not an issuer.
+pub(crate) fn notification_domain(db: &rusqlite::Connection) -> Option<String> {
+    let policy = crate::store::get::<Policy>(db, "access").ok()??;
+    (policy.mode == "domain" && policy.domain != policy.pending && hostname(&policy.domain).is_ok())
+        .then_some(policy.domain)
+}
+
 impl Policy {
     fn direct(&self) -> bool {
         self.mode == "direct" || (self.mode == "domain" && self.keep_direct)

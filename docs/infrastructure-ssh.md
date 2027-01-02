@@ -29,7 +29,7 @@ When you select **Stop**, the panel requests current connections and shows the i
 
 ## Temporary Linux access
 
-For version 0.18, begin with [SSH preparation in the panel](ssh.md). The earlier temporary key mechanism and manual server preparation below need only `ssh`.
+For named keys and OpenSSH settings, start with [SSH access](ssh.md). The temporary grants below require the `ssh` permission on the target server. A server administrator must prepare the key source first. [Changing the SSH port](ssh.md#change-the-ssh-port) and [correcting Fail2ban](ssh.md#correct-the-fail2ban-port) have separate permissions and confirmation steps.
 
 Open **Servers → SSH access**. Find Arivo members in **Settings → Access → Arivo users and groups**. For system accounts, open [Linux users](accounts.md).
 
@@ -51,13 +51,13 @@ AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/arivo-key
 3. Run `sudo sshd -t`. On error, fix or restore the settings while keeping the original session open. Check `sudo sshd -T` output. For `Match` conditions, use `sshd -T -C` with the actual user and network parameters.
 4. Reload SSH configuration as usual, check permanent access in a separate window and refresh the card. Arivo checks only local file sources. It cannot verify external network rules, PAM or whether the owner has a working backup key.
 
-This release requires OpenSSH 9.1 or later with [expiry-time](https://man.openbsd.org/sshd#expiry-time) support. It supports regular local accounts with a shell, UID 1000–59999 and a home directory at `/home/<login>` or `/var/lib/arivo-users/<login>`. Nonstandard sources, unconfirmed file permissions or unrelated entries in the managed file may block issuance. Existing keys stay intact.
+Issuing a temporary key requires OpenSSH 9.1 or later with [expiry-time](https://man.openbsd.org/sshd#expiry-time) support. Arivo supports regular local accounts with a shell, UID 1000–59999 and a home directory at `/home/<login>` or `/var/lib/arivo-users/<login>`. Nonstandard sources, unconfirmed file permissions or unrelated entries in the managed file may block issuance. Existing keys stay intact.
 
 <a id="дать-доступ-на-два-часа"></a>
 
 ### Grant two hours of access
 
-1. Select the user and choose **Grant temporary access**. Paste one line of a public key from a `.pub` file. Never send private keys to the panel, agents or a chat.
+1. Open the user’s card and select **Grant temporary access**. If an SSH change or recovery is pending, check its outcome first. Paste one line from a public `.pub` file. Never send private keys to the panel, agents or a chat.
 2. Choose a duration between 15 minutes and 24 hours. The default is two hours. Specify a user with an independent permanent key without extra options. Arivo checks that such a key exists.
 3. Verify the displayed fingerprint, username, server and expiry. Confirm separately that you actually signed in with the backup key. The plan lasts up to 15 minutes. Key or parameter changes before confirmation require a new check.
 4. To revoke access early, select **Revoke** beside the intended entry. Other keys stay intact. The card and action log show who issued the grant and when it expires.

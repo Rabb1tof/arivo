@@ -14,8 +14,8 @@ async function run() {
     const by = (s) => page.locator(s);
     await page.goto(origin);
     assert.equal(await page.evaluate(() => window.isSecureContext), false);
-    // A Russian browser still starts in English. Only the anonymous page
-    // should use our temporary choice before the owner signs in.
+    // A fresh browser starts in English. The explicit choice on the
+    // sign-in page must survive authentication and a page reload.
     const warning = by('#firstRunForm [role=alert]');
     await warning.filter({ hasText: 'without encryption' }).waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'en');
@@ -26,10 +26,17 @@ async function run() {
     await by('[name=password]').fill(password);
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
-    assert.equal(await by('html').getAttribute('lang'), 'en');
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
+    await by('#side [data-action=account-language]').click();
+    await by('dialog .language-options[aria-busy=false]').waitFor();
+    assert.equal(await by('dialog [data-action=retry-language]').isVisible(), false);
     await page.reload();
     await by('.hero').waitFor();
-    assert.equal(await by('html').getAttribute('lang'), 'en');
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
+    await by('#side [data-action=account-language]').click();
+    await by('dialog [data-action=choose-language][data-id=en]').click();
+    await by('html[lang=en] dialog .language-options[aria-busy=false]').waitFor();
+    await page.keyboard.press('Escape');
     await by('#side [data-id=settings]').click();
     await by('.section-links [data-id=metric-settings]').click();
     await by('[data-action=storage][data-id="5"]').click();

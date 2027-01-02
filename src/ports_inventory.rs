@@ -226,8 +226,7 @@ impl Inventory {
             }
         }
         for line in ssh.lines() {
-            if let Some(port) = line
-                .strip_prefix("port ")
+            if let Some(port) = crate::ssh_config::directive(line, "port")
                 .and_then(|s| s.parse().ok())
                 .or_else(|| {
                     line.trim_end()

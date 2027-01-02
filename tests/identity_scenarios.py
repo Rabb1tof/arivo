@@ -44,8 +44,9 @@ class Identities(unittest.TestCase):
 
         initial = channel()
         self.assertEqual(initial["language"],"en")
+        self.assertEqual(initial["timezone"], "")
         payload = {"channel":"webhook","config":{
-            "language":"de", "language_revision":initial["language_revision"]}}
+            "language":"de", "timezone":"Europe/Berlin", "language_revision":initial["language_revision"]}}
         viewer = self.team("invite", name="readonly", role="viewer",
                            policy=policy(zones=["integrations"]))
         reader = self.sign_in("readonly", viewer["code"])
@@ -57,12 +58,14 @@ class Identities(unittest.TestCase):
         approval = editor.send("panel/channel-set",payload | {"request_id":str(uuid.uuid4())},202)
         self.assertEqual(approval["state"],"pending")
         self.assertEqual(approval["summary"]["message_language"],"de")
+        self.assertEqual(approval["summary"]["message_timezone"], "Europe/Berlin")
         self.assertNotIn("target.invalid",json.dumps(approval))
         self.assertEqual(channel(),initial)
         result = self.owner.send("panel/decision",{"id":approval["operation_id"],"approve":True})
         self.assertEqual(result["state"],"done")
         updated = channel()
         self.assertEqual(updated["language"],"de")
+        self.assertEqual(updated["timezone"], "Europe/Berlin")
         self.assertTrue(updated["has_secret"])
         self.assertNotIn("target.invalid",json.dumps(updated))
         self.owner.send("panel/channel-set",payload,400)

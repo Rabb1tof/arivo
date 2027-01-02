@@ -367,6 +367,22 @@ async fn late_agent_reconnect_checks_the_recovered_set_without_the_staging_direc
 }
 
 #[test]
+fn legacy_rollback_waits_for_a_first_traefik_publication_even_without_a_dashboard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let prior = "0.20.0-rc.2";
+    assert!(rollback_policy(root, prior).is_ok());
+    let marker = root.join(crate::routes::REFRESH);
+    crate::util::write_atomic(&marker, format!("start:{}\nbackup", "d".repeat(64)), 0o600)?;
+    let reason = rollback_policy(root, prior).unwrap_err();
+    assert_eq!(reason.0, crate::routes::START_PENDING.0);
+    assert!(rollback_policy(root, "0.20.0-rc.3").is_ok());
+    fs::remove_file(marker)?;
+    assert!(rollback_policy(root, prior).is_ok());
+    Ok(())
+}
+
+#[test]
 fn rollback_rejects_unproven_versions_and_keeps_current_policies_and_agent() -> Result<()> {
     use rusqlite::Connection;
     let old = tempfile::tempdir()?;

@@ -12,20 +12,20 @@
 
 *Russian interface from an earlier build.*
 
-[Preparation](#prepare-the-server) · [Keys](#issue-a-key) · [Invitations](#invite-a-colleague) · [Password](#password-sign-in) · [Second factor](#second-factor) · [Terminal](#terminal) · [Diagnostics](#if-you-cannot-sign-in)
+[Preparation](#prepare-the-server) · [Keys](#issue-a-key) · [Invitations](#invite-a-colleague) · [Password](#password-sign-in) · [Port](#change-the-ssh-port) · [Fail2ban](#correct-the-fail2ban-port) · [Second factor](#second-factor) · [Terminal](#terminal) · [Diagnostics](#if-you-cannot-sign-in) · [Alerts](#protection-and-notifications)
 
 <a id="подготовка-сервера"></a>
 
 ## Prepare the server
 
-1. Update the panel and selected agent to version 0.19 or later. Remote servers must allow management. Check [local permissions](server-permissions.md) with `sudo arivo settings --show`. To change settings from the panel, you need owner rights, HTTPS and `ssh-admin` on the selected node. The local administrator can enable it with `sudo arivo settings --enable ssh-admin`. General settings support standard OpenSSH 8.9 or later on Debian and Ubuntu. Issuing temporary keys with UTC expiry requires [OpenSSH 9.1](https://www.openssh.org/txt/release-9.1) or later. On 9.0, you can still revoke previously issued keys.
+1. Use owner access over HTTPS. Remote servers must allow management. Check [local permissions](server-permissions.md) on the target with `sudo arivo settings --show`. The server administrator can enable OpenSSH configuration with `sudo arivo settings --enable ssh-admin`. General settings support standard OpenSSH 8.9 or later on Debian and Ubuntu. Issuing temporary keys with UTC expiry requires [OpenSSH 9.1](https://www.openssh.org/txt/release-9.1) or later. On 9.0, you can still revoke previously issued keys.
 2. Make sure you have an independent recovery console. Sign in with a permanent key for an administrator with sudo or root privileges. Keep this session open throughout verification.
 3. Open **Servers → SSH access → Check configuration**. If the Arivo key source is missing, select **Set up SSH**. Verify the server, proposed changes and administrator username. Manually installed keys stay in place.
 4. After selecting **Apply for 3 minutes**, sign in from a new window with that administrator’s key. Copy the command from the panel and verify the IP and port. Reusing an existing SSH connection cannot verify a new sign-in. Select **Check sign-in**, then **Save settings**.
 
-Other server changes may be temporarily unavailable during verification. **Restore previous settings** cancels the attempt. Without confirmation, the server rolls back automatically after 180 seconds, even if it loses contact with the panel. Check the result after reconnecting. If the status is unclear, leave the backup session open and use the recovery console.
+Other server changes may be temporarily unavailable during verification. **Restore previous settings** cancels the attempt. Without confirmation the server starts rollback after 180 seconds, even if it loses contact with the panel. Check the result after reconnecting. If the status is unclear, leave the backup session open and use the recovery console.
 
-If `ssh.service` stopped during verification, the timer restores the SSH and PAM files and leaves the service stopped. Check the service status from the server console after a failure.
+If `ssh.service` stopped during verification, recovery restores the SSH and PAM files without starting that service. Check the service and socket from the console after a failure.
 
 **If root is the only account**, select **Configure SSH**. You can fill out the form before connecting. By verification time, keep a root session open using an unrestricted permanent key from the user’s primary key file. The journal and session must confirm this sign-in. Saving requires a second connection. You cannot lock out the account performing verification. Before disabling root access, verify a separate sudo administrator login and select it for confirmation. Connecting the Arivo key source through root and setting up a second factor are separate operations. The second factor requires an independent non-root administrator.
 
@@ -116,13 +116,35 @@ Complex `AuthenticationMethods` chains and third-party `Match` blocks need manua
 
 ## Change the SSH port
 
-1. Open the provider’s recovery console. Separately sign in over SSH on the current port and leave the session open. Check the rules for the new TCP port on both the server and the provider network. Keep the old port allowed through confirmation.
-2. In **SSH access → Configure SSH**, specify the new **SSH TCP port** and the administrator who will verify access. Select **Review changes**. Check the server, file and both port numbers. With UFW on, you need an explicit allow rule for the address of your active connection. With UFW off or absent, check the network rules manually. The panel cannot confirm external access.
-3. Confirm that you checked the network and have console access. Select **Apply for 3 minutes**. For standard `ssh.socket` with the OpenSSH generator, the panel reloads systemd settings, checks the port and addresses, then restarts the socket and service. New connections may briefly be unavailable. A regular `ssh.service` needs only a configuration reload.
-4. In a separate PuTTY window, enter the new port and sign in again as the same administrator. Keep both connections open. Select **Check sign-in → Save settings**. If the new port is unreachable, select **Restore previous settings** or await automatic rollback. If another process changed the files, inspect them from the console.
-5. Check the port in **SSH protection**. Review the old port’s allow rule only after successful sign-in. Adjust UFW, provider firewall and Fail2ban rules separately.
+As an owner over HTTPS, open **Servers → SSH access → SSH port and protection**. Compare the listening port, OpenSSH setting and Fail2ban rule. Expand **Where the port is set** to see the files. For the new controls, update the panel, target agent and executor to 0.20.0-rc.3 or later. An older agent may show only diagnostics.
 
-If `sshd_config` or an included `sshd_config.d/*.conf` file specifies a single numeric `Port`, Arivo changes only its value. For the default port without an explicit directive, Arivo adds a block to the main file. Multiple ports, a custom `ListenAddress`, nonstandard sockets or unconfirmed service state require manual review. The panel explains why. Editing the address or port in the SSH client instructions changes only the suggested connection command.
+| Goal | Action | Local permissions |
+|---|---|---|
+| Keep the working SSH port | [Correct the Fail2ban port](#correct-the-fail2ban-port) | `ssh-protection`, `firewall` |
+| Move SSH only | **Change SSH port** | `ssh-admin` |
+| Change SSH and the jail together | Select **Also change the Fail2ban rule to the new SSH port** | All three |
+
+1. Keep the provider console and an SSH administrator session on the old port open. Allow the new TCP port on the server and at the provider. Keep the old port allowed. With UFW active, Arivo checks for an explicit allow rule for your connection.
+2. Select **Change SSH port**, enter the port and select the administrator. The Fail2ban option starts unchecked. Choose **Review changes** and verify the server, files, ports and any jail change.
+3. Confirm network access and the independent sign-in separately. Select **Apply for 3 minutes**. Arivo reloads `ssh.service` or restarts the socket and service for socket activation. New connections may briefly pause.
+4. Sign in on the new port in another window using the selected account and method. Choose **Check sign-in → Save settings**. If unsuccessful, choose **Restore previous settings**. Without confirmation the local timer starts rollback after 180 seconds, including any joint jail change.
+5. Refresh and verify both ports before closing the original session or removing the old allow rule. If you changed SSH alone, the jail may still use the old port.
+
+Arivo supports one numeric `Port` in `sshd_config` or `sshd_config.d/*.conf`. Without it, Arivo adds a managed block to the main file. For `ssh.socket` with the standard OpenSSH generator, Arivo recognizes one local override by its contents. It updates both port values if the file resets the listeners and binds all IPv4 and IPv6 addresses separately on one port. Multiple ports, a custom `ListenAddress` or ambiguous settings require manual review.
+
+<a id="исправить-порт-fail2ban"></a>
+
+### Correct the Fail2ban port
+
+If the rule uses `ssh`, `getent services ssh/tcp` often returns 22 even after an SSH port change. Under **Open SSH protection**, select **Review the Fail2ban port change** when the rule differs from the single verified listener and `sshd -T`. Arivo compares the running filter and saved rules before offering a plan. Review the ports and file. Keep console access, confirm an independent sign-in and select **Correct the Fail2ban port** within two minutes.
+
+Arivo writes only its own `/etc/fail2ban/jail.d/zz-arivo-sshd.local`, reloads the `sshd` jail and verifies the live action. SSH and firewall allow rules stay unchanged. Select **Refresh** and compare the ports. A match alone cannot prove a particular ban worked.
+
+**If correction is unavailable**, check the reason. The running jail needs a recognized stock filter, one supported TCP action, a supported log source, fixed limits and matching live and saved settings. Arivo preserves unrecognized files. Review any pending filter edits directly on the server. Custom actions and all-port bans require manual management. Wait for bans to expire. Port correction never clears them. If a firewall chain or set for `sshd` remains even with a verified empty ban list, ask the administrator to inspect it.
+
+Verified combinations include stock `nftables` on Ubuntu 24.04, 26.04, 26.10 and Debian 13, and `iptables-multiport` on Ubuntu 22.04 and Debian 12. The Debian 12 test image lacked `/var/log/auth.log`, so the administrator selected the systemd backend first. Arivo leaves the log source unchanged. Other package variants may differ.
+
+**After an interruption**, keep console access open and refresh before retrying. SSH may already be back on its old port while Fail2ban recovery is pending. A new ban, service failure or external edit can prevent rollback. If changes remain blocked, have the administrator check the listener, [file precedence](https://manpages.debian.org/bookworm/fail2ban/jail.conf.5.en.html), `sudo fail2ban-client -t`, `fail2ban-client status sshd`, `fail2ban-client get sshd actions` and the Arivo SSH recovery service.
 
 <a id="второй-фактор"></a>
 
@@ -176,22 +198,13 @@ Checks are off initially. For each node, the owner decides whether Arivo may rea
 
 To see every new sign-in, enable **Check events on this server** and **Every successful sign-in with the username**. Select **Save selection**. Without the second switch, Arivo groups repeated root sign-ins from one IP for 10 minutes. Selecting only key expiry produces no successful sign-in alerts.
 
-**SSH access → Open SSH protection** contains Fail2ban and notification settings. Installing a missing package requires OS package permissions. Check the selected rule, addresses and ban duration. Several people may share a public IP. Custom configurations allow viewing only.
+**Open SSH protection** shows the `sshd` jail, banned addresses and ban durations when available. Installing Fail2ban requires `packages`. Check for a shared public IP before blocking anyone. If the ports differ, new bans and stricter rules are unavailable. A supported rule may still allow lifting a ban. During recovery, wait for the result. With the older `iptables-multiport` action on Ubuntu 22.04, Arivo can [correct the port](#correct-the-fail2ban-port) but the administrator manages bans on the server.
 
-In **SSH protection**, compare the port where the SSH service or `ssh.socket` accepts connections, the port reported by `sshd -T` and the TCP port used by the Fail2ban action. A service name of `ssh` in the rule means the value returned by `getent services ssh/tcp`. Many systems return 22. Package installation may retain that name in the system rule and miss an earlier port change. Matching ports alone cannot prove that a particular ban worked.
+In notification settings, select sign-ins from a new IP or as root, five failures from one IP within 10 minutes and Arivo key expiry independently. Enabling checks accounts for known addresses without sending old events. For external delivery, review the server’s urgent recipients under **Integrations → Alerts** and enable sending separately. Failed attempts never disclose attempted usernames.
 
-If SSH has one verified port, such as 2205, and the rule specifies another, check `[sshd]`. For a standard single-port action, the administrator can set an override in `/etc/fail2ban/jail.d/sshd.local` without overwriting other settings. [File processing order](https://manpages.debian.org/bookworm/fail2ban/jail.conf.5.en.html) affects the result.
+Starting in 0.20.0-rc.3, a successful sign-in alert shows the server, source IP, event time and the account when your selection permits it. The authentication method appears only if OpenSSH confirms a recognized method and the agent and executor supply it. Earlier agents can keep sending alerts without that field. The [destination time zone](operations.md#notification-delivery) controls the displayed time. For example, an event at 08:17:44 UTC on January 2, 2027 appears at 11:17:44 in `Europe/Moscow`.
 
-```ini
-[sshd]
-port = 2205
-```
-
-Keep backup console access. Check configuration with `sudo fail2ban-client -t`. After applying it on the server, select **Refresh** and verify the actual action. For custom actions, multiple ports, discrepancies between the socket and configuration, or an unclear cause, stop and inspect the settings manually. For the older `iptables-multiport` variant in Fail2ban 0.11.2, Arivo shows the port if it recognizes the action template. If the action checks only for the chain’s existence without verifying the port, manage bans directly on the server. Opening the dialog leaves files and network rules untouched. Until the port is confirmed, the panel disables new bans and stricter rules. For a supported rule you can still lift an existing ban.
-
-A verified empty list means the `sshd` rule currently blocks no addresses. If the list is unreadable, the panel omits the count. Changing the rule requires a verifiable standard `nftables` or `iptables` configuration with one SSH TCP port, known exclusions and fixed duration. The server administrator manages all-port actions, multiple actions and custom scripts. Check with `fail2ban-client status sshd` and `fail2ban-client get sshd actions` on the selected machine.
-
-In notification settings, select sign-ins from a new IP or as root, five failures from one IP within 10 minutes, and Arivo key expiry independently. Enabling checks accounts for known addresses without sending old events. For external delivery, review urgent message recipients and enable sending separately. They see the time, IP, server and, when configured, username. Failed attempts never disclose attempted usernames.
+If you do not recognize a sign-in, select the server and open **Log → Sign-ins and actions**. Review the account’s SSH access. When the panel has a confirmed primary domain, the message also includes a direct link to that server’s sign-in log. The link still requires panel sign-in and permission to view the server.
 
 The five-failure threshold includes individual OpenSSH rejections and completed attempts with an unknown user. If a connection closes before sign-in with no separate rejection, the panel counts one attempt when the journal identifies an unknown user. A closure alone does not count. For a remote server, update the agent too.
 

@@ -2,7 +2,7 @@
 
 <!-- arivo-languages -->
 [English](installation.md) · **Русский**
-<!-- source-sha256: f532db0bf867b3790b28554d72b5d5bf018737e080785e07022c7d103b9a6110 translation-sha256: d9bc8256b0546059178109fcb2c7d9f1d00b1fa4668b7e40b8d41ed7c8515bd6 -->
+<!-- source-sha256: efa8cf66dc8e3672aa6a3a031a6eeb1ab335b94735eeec8f44701b2a71af09c8 translation-sha256: 20fb1d3453cfe88906ce2008e7a43c8e24a7992469239eb53b9db92293940304 -->
 <!-- /arivo-languages -->
 
 Подключитесь к серверу по SSH. Команда ниже выбирает последний **стабильный** выпуск.
@@ -11,9 +11,9 @@
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-Чтобы проверить **0.20.0-rc.2** после публикации, используйте команду из [описания выпуска с этим тегом](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.2). Если Arivo уже установлен, сначала проверьте [порядок обновления](release-channels.ru.md#переход-на-0200-rc2) и [выбор канала](release-channels.ru.md).
+Чтобы проверить **0.20.0-rc.3** после публикации, используйте команду из [описания выпуска с этим тегом](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.3). Если Arivo уже установлен, сначала проверьте [порядок обновления](release-channels.ru.md#переход-на-0200-rc3) и [выбор канала](release-channels.ru.md).
 
-Установщик 0.20.0-rc.2 по умолчанию использует английский. Передайте `--language ru` для русского языка или `--language de` для немецкого. [Выбор языка до и после входа](languages.ru.md).
+Установщик 0.20.0-rc.3 по умолчанию использует английский. Передайте `--language ru` для русского языка или `--language de` для немецкого. [Выбор языка до и после входа](languages.ru.md).
 
 В терминале установщик предложит два варианта.
 
@@ -53,7 +53,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh
 Пример для первой установки предрелиза с базовыми правами и комплектом инструментов. Перед запуском убедитесь, что тег уже опубликован. Панель будет доступна через локальный вход или SSH-туннель.
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.2/install.sh | sh -s -- panel --native --local --profile basic --with-tools
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.3/install.sh | sh -s -- panel --native --local --profile basic --with-tools
 ```
 
 На каждом узле права меняются локально через `sudo arivo settings`. [Профили, отдельные действия и переход с прежней версии](server-permissions.ru.md).

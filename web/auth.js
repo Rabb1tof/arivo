@@ -169,7 +169,7 @@ export async function showLogin() {
   setup = null;
   try {
     status = await startupRead('auth/status');
-    if (signedIn() && status.session) return finish(status.session);
+    if (signedIn() && status.session) return finish(status.session, false);
     if (signedIn()) clearSession(false);
     if (status.registered) chooseLogin();
     else if (status.activation) showCode();
@@ -196,11 +196,11 @@ export async function showLogin() {
     );
   }
 }
-async function finish(data) {
+async function finish(data, interactive = true) {
   setup = null;
   setSession({ ...data, access_version: status.access_version, server_tools: status.server_tools });
   connecting();
-  if (!(await accountLanguage(data.language))) return;
+  if (!(await accountLanguage(data.language, interactive && !!data.token))) return;
   document.body.classList.remove('first-run');
   window.dispatchEvent(new Event('signed-in'));
 }

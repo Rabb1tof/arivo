@@ -101,7 +101,7 @@ async function live() {
     await by('[data-form=login] [name=password]').fill(password);
     await by('[data-form=login] button[type=submit]').click();
     await by('.release-history').waitFor();
-    const previous = phase === 'primary' ? 'de' : display;
+    const previous = display;
     assert.equal(await by('html').getAttribute('lang'), previous);
     const history = by('.release-history details');
     await history.locator('summary').click();
@@ -111,7 +111,12 @@ async function live() {
     await picker.waitFor();
     assert.equal(await picker.locator('[aria-pressed=true]').getAttribute('data-id'), previous);
     assert.equal(await picker.locator('[data-id=pl]').count(), Number(supported));
-    if (phase === 'primary') await choose('pl');
+    if (phase === 'primary') {
+      await picker.locator('.language-options[aria-busy=false]').waitFor();
+      assert.deepEqual(saves, ['pl']);
+      await choose('de');
+      await choose('pl');
+    }
     if (supported)
       assert.equal(await picker.locator('.language-options').getAttribute('aria-label'), 'Język');
     await page.keyboard.press('Escape');
@@ -119,7 +124,7 @@ async function live() {
     assert.equal(await by('html').getAttribute('lang'), display);
     assert.ok(await history.evaluate((element) => element.open));
     assert.deepEqual(releases, before);
-    assert.deepEqual(saves, phase === 'primary' ? ['pl'] : []);
+    assert.deepEqual(saves, phase === 'primary' ? ['pl', 'de', 'pl'] : []);
     assert.deepEqual(releases, ['panel/release']);
     if (supported) assert.equal(await by('.release-history h2').innerText(), 'Co nowego');
     const rows = await by('.release-history [data-release-version]').evaluateAll((nodes) =>
