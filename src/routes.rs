@@ -1646,6 +1646,33 @@ pub(crate) fn guard_start(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// write_atomic can report a failed directory sync after the rename. Return
+// the decision to the prior table before stopping the verified provider.
+// On interruption, discovery then knows which side of the commit survived.
+pub(crate) fn restore_start_table(
+    root: &Path,
+    before: &BTreeMap<String, Route>,
+    proposed: &BTreeMap<String, Route>,
+) -> Result<()> {
+    let marker = refresh_marker(root)?.ok_or(START_PENDING)?;
+    ensure!(
+        marker.strip_prefix(START_MARKER) == Some(table_digest(before)?.as_bytes()),
+        START_PENDING
+    );
+    let current = list(root)?;
+    if &current == proposed {
+        write_atomic(
+            &root.join("routes.json"),
+            serde_json::to_vec(before)?,
+            0o600,
+        )?;
+    } else {
+        ensure!(&current == before, START_PENDING);
+    }
+    ensure!(&list(root)? == before, START_PENDING);
+    Ok(())
+}
+
 // A synchronous refusal can retire its own marker only after restoring
 // the provider, under deployment.lock, before committing any new table.
 pub(crate) fn finish_restored_start(root: &Path) -> Result<()> {
@@ -1994,6 +2021,49 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_first_commit_restores_the_decision_before_stopping_the_provider() -> Result<()>
+    {
+        use crate::node_routes::{Kind, tests::example};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let site = example(Kind::Http, "shop.test", "/", 8731, 0);
+        let before = BTreeMap::new();
+        let next = BTreeMap::from([(site.instance.clone(), site)]);
+        let marker = root.join(REFRESH);
+        let publish = async |root: &Path, table: &BTreeMap<String, Route>| -> Result<()> {
+            if table == &next {
+                begin_edit(root, table, false, false, Some(b"backup".to_vec()))?;
+                fs::write(root.join("provider"), b"running")?;
+            } else {
+                assert_eq!(list(root)?, next);
+                restore_start_table(root, &before, &next)?;
+                assert_eq!(list(root)?, before);
+                assert_eq!(fs::read(root.join("provider"))?, b"running");
+                assert!(marker.exists());
+                fs::write(root.join("provider"), b"stopped")?;
+                finish_restored_start(root)?;
+            }
+            Ok(())
+        };
+        let failed = || -> Result<()> {
+            assert_eq!(list(root)?, next);
+            bail!("failure after rename")
+        };
+        let error = commit_table(root, &before, &next, failed, publish)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "failure after rename");
+        assert_eq!(list(root)?, before);
+        assert_eq!(fs::read(root.join("provider"))?, b"stopped");
+        assert!(!marker.exists());
+        begin_edit(root, &next, false, false, Some(b"backup".to_vec()))?;
+        restore_start_table(root, &before, &next)?;
+        assert!(restore_start_table(root, &next, &before).is_err());
+        assert!(marker.exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stale_proxy_reviews_and_uncommitted_starts_never_activate_the_old_table() -> Result<()>

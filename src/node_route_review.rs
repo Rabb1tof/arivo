@@ -577,11 +577,11 @@ impl Pending {
             };
             let apply = async |root: &Path, table: &Table| -> Result<()> {
                 if table == &before.routes {
+                    if self.start {
+                        routes::restore_start_table(root, table, &self.routes)?;
+                    }
                     restore(root).await?;
-                    // A write failure before rename leaves the original
-                    // table intact. If durability is still in doubt, keep
-                    // the journal for discovery after commit_table returns.
-                    if self.start && routes::list(root).as_ref().ok() == Some(table) {
+                    if self.start {
                         routes::finish_restored_start(root)?;
                     }
                     return Ok(());
