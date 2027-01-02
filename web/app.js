@@ -417,7 +417,7 @@ function showWait(signal, action) {
   let notice;
   const timer = setTimeout(() => {
     notice = document.createElement('div');
-    notice.className = 'page-wait card spread wrap';
+    notice.classList.add('page-wait', 'card', 'spread', 'wrap');
     paint(
       notice,
       html`<span class="break" role="status">${phrase('connection.waiting')}</span>

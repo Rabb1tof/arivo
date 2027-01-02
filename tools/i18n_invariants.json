@@ -77,7 +77,7 @@
   "English recovery copy before scripts or catalogs can load": [
     ["src/language.rs", "candidate", "Message unavailable. Support code {code}."],
     ["web/app.js", "display", "Could not load the interface. Check your connection and try again.", "Try again"],
-    ["web/index.html", "display", "Navigation", "Connecting to Arivo…", "Reloading will discard the unsaved changes on this page."],
+    ["web/index.html", "display", "Navigation", "Connecting to Arivo…", "Reload Arivo", "Reloading will discard the unsaved changes on this page."],
     ["web/index.html", "display", "Reload and discard changes", "Enable JavaScript to use Arivo."],
     ["web/language.js", "candidate", "Message unavailable. Support code L-WEB-01."]
   ],
