@@ -19,7 +19,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 #[path = "control.rs"]
 mod control;
@@ -37,6 +37,7 @@ struct Web {
     rollout: crate::rollout::Rollout,
     access: crate::access::Access,
     connections: Arc<Semaphore>,
+    assets: Arc<AssetQueue>,
     streams: Arc<Semaphore>,
     transition: watch::Sender<Option<ProxyTransition>>,
     control: control::Control,
@@ -88,6 +89,7 @@ pub async fn router(
         node,
         access,
         connections: Arc::new(Semaphore::new(32)),
+        assets: Default::default(),
         streams: Arc::new(Semaphore::new(20)),
         transition: watch::channel(None).0,
         control: control::Control::default(),
@@ -293,8 +295,45 @@ async fn logged(s: Web, req: Request, next: Next) -> Response {
     let log = s.node.requests.clone();
     crate::requests::capture(&log, event, secure_inner(s, req, next)).await
 }
+// A cold page imports over 100 files. A proxy can forward many at once,
+// while each new upstream connection still needs its audit peer verified.
+// Only known page files can wait. They use at most half the request slots.
+struct AssetQueue {
+    pending: Semaphore,
+    active: Semaphore,
+}
+impl Default for AssetQueue {
+    fn default() -> Self {
+        Self {
+            pending: Semaphore::new(256),
+            active: Semaphore::new(16),
+        }
+    }
+}
+impl Web {
+    async fn admit(
+        &self,
+        method: &axum::http::Method,
+        path: &str,
+    ) -> Option<(SemaphorePermit<'_>, Option<SemaphorePermit<'_>>)> {
+        if !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+            || !(path == "/" || path.strip_prefix('/').and_then(asset).is_some())
+        {
+            return Some((self.connections.try_acquire().ok()?, None));
+        }
+        let _waiting = self.assets.pending.try_acquire().ok()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let file = self.assets.active.acquire().await.ok()?;
+            let request = self.connections.acquire().await.ok()?;
+            Some((request, Some(file)))
+        })
+        .await
+        .ok()?
+    }
+}
+
 async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
-    let Ok(_permit) = s.connections.try_acquire() else {
+    let Some(_permits) = s.admit(req.method(), req.uri().path()).await else {
         return crate::requests::reject(
             StatusCode::TOO_MANY_REQUESTS.into_response(),
             Msg("server.request.connections"),
@@ -1422,6 +1461,64 @@ async fn webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_burst_of_page_imports_waits_for_capacity_without_queueing_api_calls() -> Result<()> {
+        use tower::ServiceExt;
+        let (_dir, web, _socket) = maintenance::web_fixture().await?;
+        let router = routes(web.clone());
+        let send = |method: &str, path: &str, host: &str| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let host = "127.0.0.1:0";
+        // Hold the only worker, as when resolving the proxy peer for the access log.
+        let worker = web.connections.try_acquire()?;
+        let imports = futures_util::future::join_all((0..160).map(|i| {
+            send(
+                "GET",
+                ["/", "/app.js", "/style.css", "/i18n/registry.json"][i % 4],
+                host,
+            )
+        }));
+        tokio::pin!(imports);
+        assert!(futures_util::poll!(&mut imports).is_pending());
+        for (method, path) in [
+            ("POST", "/api/v1/auth/status"),
+            ("GET", "/api/v1/nodes/local/stream"),
+            ("GET", "/unknown.js"),
+            ("POST", "/app.js"),
+        ] {
+            assert_eq!(
+                send(method, path, host).await?.status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        drop(worker);
+        for result in tokio::time::timeout(Duration::from_secs(3), imports).await? {
+            let response = result?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+        }
+        assert_eq!(
+            send("HEAD", "/app.js", "wrong.test").await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("HEAD", "/app.js", host).await?.status(),
+            StatusCode::OK
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn recovery_codes_do_not_replace_unknown_outcomes_or_leak_internal_causes() -> Result<()>
     {

@@ -256,8 +256,7 @@
   background: color-mix(in srgb, var(--bg) 26%, transparent);
   backdrop-filter: none;
 }
-#modal:has(#inbox) > .spread,
-#modal:has(#inbox) > [data-dialog-languages] {
+#modal:has(#inbox) > .spread {
   flex: none;
 }
 #modal:has(#inbox) #modal-title,

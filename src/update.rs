@@ -115,6 +115,20 @@ fn official(base: &str) -> bool {
     base == format!("{RELEASES}/latest/download") || official_pin(base).is_some()
 }
 
+// Never turn a custom feed, an older unmarked cache, or a URL supplied by
+// a peer into a public link. The executor marks the source at verification.
+pub(crate) fn release_page(status: &Value) -> Option<String> {
+    let version = status["available"].as_str()?;
+    (status["official"] == true
+        && status["checked_official"] == true
+        && status["track"].is_string()
+        && status["track"] == status["checked_track"]
+        && version.len() <= 90
+        && !version.contains('+')
+        && semver::Version::parse(version).is_ok())
+    .then(|| format!("{RELEASES}/tag/v{version}"))
+}
+
 fn published_installer(release: &Value, version: &str) -> bool {
     let uploaded = |file: &str| {
         release["assets"].as_array().is_some_and(|assets| {
@@ -462,7 +476,7 @@ fn status(root: &Path) -> Result<Value> {
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
-        "official":official(base),"prerelease_supported":supports(base),
+        "official":official(base),"checked_official":cached["official"] == true,"prerelease_supported":supports(base),
         "rollback":previous.is_some(),"rollback_version":previous,"last":last,"notes":cached["notes"]});
     result["emergency_copy"] = json!(root.join("update-recovery").is_dir());
     result["legacy_emergency_copy"] = json!(
@@ -990,7 +1004,10 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         } else {
             None
         };
-        let check = json!({"checked":now(),"track":track,"available":m.version,"newer":newer,"notes":notes});
+        let verified_official = official(&src.base)
+            && VerifyingKey::from_public_key_pem(include_str!("../packaging/release.pub"))
+                .is_ok_and(|key| key == src.key);
+        let check = json!({"checked":now(),"track":track,"available":m.version,"newer":newer,"notes":notes,"official":verified_official});
         write_atomic(
             &root.join("release-check.json"),
             serde_json::to_vec(&check)?,

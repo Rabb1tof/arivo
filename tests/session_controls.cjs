@@ -40,7 +40,20 @@ module.exports = async function sessionControls(browser) {
     await page.clock.install();
     await page.route(origin + '/api/v1/auth/logout', (r) => r.fulfill({ json: { ok: true } }));
     const project = 'project/site%3Aprod';
+    await page.route(origin + '/projects.js', (route) => route.fulfill({ status: 429 }), {
+      times: 1,
+    });
     await go(project);
+    const retry = by('#initial-retry button');
+    await retry.waitFor({ state: 'attached' });
+    // Finish the CSS delay without depending on the browser wall clock.
+    await retry.evaluate((b) => b.form.getAnimations().forEach((a) => a.finish()));
+    assert.equal(api.commands('auth/status').length, 0);
+    await retry.press('Enter');
+    await by('[data-form=handoff]').waitFor();
+    assert.equal(new URL(page.url()).hash, '#' + project);
+    assert.equal(await retry.count(), 0);
+    console.log('ok  a failed JS import offers a native reload that keeps the page fragment');
     // Keep the first authenticated read pending after the profile loads.
     const nodes = origin + '/api/v1/panel/nodes';
     let resumeNodes;
@@ -362,7 +375,7 @@ module.exports = async function sessionControls(browser) {
       ['en', 'Sent and received'],
       ['ru', 'Передано и получено'],
     ]) {
-      await account();
+      await action('account-language').click();
       await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
       await by('html[lang=' + tag + '] dialog [data-id=' + tag + '][aria-pressed=true]').waitFor();
       await dismiss();
@@ -389,6 +402,7 @@ module.exports = async function sessionControls(browser) {
     await by('#view small').filter({ hasText: 'Расчёт по календарному времени' }).waitFor();
     assert.match(await by('.readings').innerText(), /1,6 Мбит\/с/);
     console.log('ok  browser_traffic_separates_measured_rates_from_calendar_estimates');
+    await require('./page_recovery.cjs')(page, api, hits, hide);
     api.check();
     await hits();
     assert.deepEqual(errors, []);

@@ -160,7 +160,7 @@ function localNetwork(addr, password) {
   </section>`;
 }
 export async function addresses(signal) {
-  const [addr, info] = await Promise.all([panel('access', {}, signal), auth('status')]);
+  const [addr, info] = await Promise.all([panel('access', {}, signal), auth('status', {}, signal)]);
   const password = info.password;
   const labels = {
     local: phrase('address.local_only'),

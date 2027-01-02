@@ -187,6 +187,23 @@ pub(super) struct Offer<'a> {
     pub id: String,
 }
 
+// A service mirrors its source's offers, but persists neither the image
+// reference nor the companion's current ID. Resolve both in the same scan.
+pub(super) fn linked_images(inv: &Inventory) -> BTreeMap<String, &Component> {
+    if !inv
+        .rows
+        .iter()
+        .any(|row| row.kind == "service" && row.link.starts_with("image:"))
+    {
+        return BTreeMap::new();
+    }
+    inv.rows
+        .iter()
+        .filter(|row| row.kind == "image")
+        .map(|row| (row.key(), row))
+        .collect()
+}
+
 impl Offer<'_> {
     pub fn public(&self, row: &Component) -> Value {
         let mut view = serde_json::json!(self);
@@ -200,42 +217,112 @@ impl Offer<'_> {
         view
     }
 
-    pub fn summary(&self, row: &Component) -> crate::language::Text {
-        use crate::language::Text;
+    pub fn summary(
+        &self,
+        target: &Component,
+        images: &BTreeMap<String, &Component>,
+    ) -> crate::language::Text {
+        use crate::language::{Msg, Text};
+        let row = images
+            .get(&target.link)
+            .copied()
+            .filter(|image| {
+                target.kind == "service"
+                    && target.version == image.version
+                    && target.available == image.available
+                    && target.next_tag == image.next_tag
+                    && target.major == image.major
+                    && target.checked == image.checked
+            })
+            .unwrap_or(target);
         let version = if self.kind == "direct" {
             row.value("available", self.version)
         } else {
             Text::literal(self.version)
         };
-        let (name, current) = if row.template_image_tags {
-            let tag = row.source.rsplit_once(':').map_or("", |(_, tag)| tag);
-            let (service, from) = if self.kind != "direct" {
-                (row.name.as_str(), tag)
-            } else if row.image_offer_service.is_empty() {
-                (row.name.as_str(), row.version.as_str())
-            } else {
-                // Older scans saved the companion name but only the app's
-                // digest. The shared tag still identifies the old selection.
-                let from = if row.image_offer_current.is_empty() {
-                    tag
+        let mut kind = self.label.presentation();
+        let mut name = row.value("name", &row.name);
+        let mut current = row.value("version", &row.version);
+        match row.kind.as_str() {
+            "image" => {
+                // Show the tag, never the source URL or private registry. Tag
+                // offers compare two tags. A rebuild compares two image IDs.
+                let tag = row
+                    .source
+                    .rsplit_once(':')
+                    .map(|(_, tag)| tag)
+                    .filter(|tag| {
+                        !row.source.contains('@') && crate::template_tags::validate_tag(tag).is_ok()
+                    });
+                let mut service = row.name.as_str();
+                if self.kind == "direct" {
+                    if let Some(tag) = tag {
+                        kind = Text {
+                            key: "server.versions.rebuilt",
+                            args: serde_json::json!({"tag":tag}),
+                        };
+                    }
+                    if row.template_image_tags && !row.image_offer_service.is_empty() {
+                        service = &row.image_offer_service;
+                        // Old scans retained only the primary image ID. The
+                        // shared tag is still known for the companion.
+                        current = if row.image_offer_current.is_empty() {
+                            kind = Msg("server.versions.content").into();
+                            tag.map(Text::literal)
+                                .unwrap_or_else(|| Msg("server.versions.no_version").into())
+                        } else {
+                            Text::literal(&row.image_offer_current)
+                        };
+                    }
+                } else if let Some(tag) = tag {
+                    current = Text::literal(tag);
+                }
+                name = Text::literal(
+                    [
+                        if target.kind == "service" {
+                            target.name.as_str()
+                        } else {
+                            ""
+                        },
+                        &row.project,
+                        service,
+                    ]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                );
+            }
+            "service" if row.link.starts_with("image:") => {
+                // A missing or mismatched source in an older snapshot cannot
+                // prove which tag or companion supplied the current value.
+                current = Msg("server.versions.no_version").into();
+            }
+            "template" => {
+                if !row.project.is_empty() {
+                    name = Text::literal(format!("{} · {}", row.project, row.name));
+                }
+                if self.kind == "direct" {
+                    kind = Msg("server.versions.recipe").into();
+                }
+            }
+            "package" => {
+                if !row.arch.is_empty() {
+                    name = Text::literal(format!("{}:{}", row.name, row.arch));
+                }
+                kind = Msg(if row.important {
+                    "server.versions.important_package"
                 } else {
-                    &row.image_offer_current
-                };
-                (row.image_offer_service.as_str(), from)
-            };
-            (
-                Text::literal(format!("{} · {service}", row.project)),
-                Text::literal(from),
-            )
-        } else {
-            (
-                row.value("name", &row.name),
-                row.value("version", &row.version),
-            )
-        };
+                    "server.versions.package"
+                })
+                .into();
+            }
+            "app" if row.source == "Git" => kind = Text::literal("Git"),
+            _ => {}
+        }
         Text {
             key: "server.versions.offer",
-            args: serde_json::json!({"name":name,"kind":self.label.presentation(),"current":current,"version":version}),
+            args: serde_json::json!({"name":name,"kind":kind,"current":current,"version":version}),
         }
     }
 }
@@ -287,20 +374,33 @@ pub(super) fn select<'a>(row: &'a Component, data: &Value) -> Result<Offer<'a>> 
     Ok(choice)
 }
 
+pub(super) fn rule_offers<'a>(
+    inv: &'a Inventory,
+    prefs: &BTreeMap<String, Reminder>,
+    summary: &mut super::UpdateSummary,
+) -> BTreeMap<String, &'a str> {
+    let mut selected = BTreeMap::new();
+    let images = linked_images(inv);
+    for row in &inv.rows {
+        if !fresh(row.checked.unwrap_or(inv.checked))
+            || matches!(row.status.as_str(), "unknown" | "error" | "observed")
+        {
+            continue;
+        }
+        for offer in offers(row, prefs).into_iter().filter(|o| !o.snoozed) {
+            summary.add(row.important, || offer.summary(row, &images));
+            selected.insert(offer.id, offer.version);
+        }
+    }
+    selected
+}
+
+#[cfg(test)]
 pub(super) fn actionable<'a>(
     inv: &'a Inventory,
     prefs: &BTreeMap<String, Reminder>,
 ) -> BTreeMap<String, &'a str> {
-    inv.rows
-        .iter()
-        .filter(|r| {
-            fresh(r.checked.unwrap_or(inv.checked))
-                && !matches!(r.status.as_str(), "unknown" | "error" | "observed")
-        })
-        .flat_map(|r| offers(r, prefs))
-        .filter(|o| !o.snoozed)
-        .map(|o| (o.id, o.version))
-        .collect()
+    rule_offers(inv, prefs, &mut super::UpdateSummary::default())
 }
 
 #[cfg(test)]
@@ -486,7 +586,10 @@ mod tests {
         };
         let mut entries = BTreeMap::new();
         for n in 0..10 {
-            entries.insert(n.to_string(), (offer.summary(&row), n == 9));
+            entries.insert(
+                n.to_string(),
+                (offer.summary(&row, &BTreeMap::new()), n == 9),
+            );
         }
         let summary = update_summary("hub", &entries.keys().cloned().collect(), &entries).unwrap();
         let db = Store::open(std::path::Path::new(":memory:"))?;

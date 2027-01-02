@@ -1603,6 +1603,7 @@ pub(crate) enum Content<'a> {
     Original(&'a str),
     Event(&'a crate::language::Text, Option<i64>),
     Lines(&'a [crate::language::Text]),
+    Localized(&'a dyn Fn(Language) -> String, Option<i64>),
 }
 
 impl<'a> From<&'a str> for Content<'a> {
@@ -1620,6 +1621,7 @@ impl Content<'_> {
         match self {
             Self::Original(value) => value.to_string(),
             Self::Event(text, _) => text.render(language),
+            Self::Localized(render, _) => render(language),
             Self::Lines(lines) => lines
                 .iter()
                 .map(|text| text.render(language))
@@ -1629,7 +1631,7 @@ impl Content<'_> {
     }
     fn event(&self) -> Option<i64> {
         match self {
-            Self::Event(_, id) => *id,
+            Self::Event(_, id) | Self::Localized(_, id) => *id,
             _ => None,
         }
     }

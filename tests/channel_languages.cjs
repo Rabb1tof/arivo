@@ -135,11 +135,7 @@ module.exports = async function channelLanguages(browser) {
     await by('dialog [name=secret]').fill('fixture-only');
     await preview('ru');
     assert.equal(await select.inputValue(), 'ru');
-    const language = by('dialog [data-action=dialog-language]');
-    await language.click();
-    await by('dialog [data-action=choose-language][data-id=de]').press('Enter');
-    await by('html[lang=de]').waitFor({ state: 'attached' });
-    await language.click();
+    await require('./dialog_language.cjs')(page, 'de');
     assert.equal(await by('dialog [name=secret]').inputValue(), 'fixture-only');
     assert.equal(await by('dialog [name=chart_hours]').inputValue(), '24');
     assert.equal(await by('dialog [name=delete_commands]').isChecked(), false);
@@ -238,7 +234,7 @@ module.exports = async function channelLanguages(browser) {
       ['en', 'Summary'],
       ['ru', 'Сводка'],
     ]) {
-      await by('#side [data-action=account]').click();
+      await by('#side [data-action=account-language]').click();
       await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
       await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
       await dismiss();

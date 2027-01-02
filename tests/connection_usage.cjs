@@ -170,14 +170,12 @@ module.exports = async function connections(browser) {
     assert.equal(switched.length, 0);
     const candidate = await act('switch-candidate').elementHandle();
     const proofs = sent.length;
-    await act('dialog-language').click();
     for (const [tag, text] of [
       ['de', 'Bestätigte Zuweisungen'],
       ['en', 'Verified assignments'],
       ['ru', 'Подтверждено назначений'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, tag);
       assert.equal(await review.locator('[role=status]').innerText(), text + ' · 3');
       assert(await candidate.evaluate((el) => el.isConnected && !el.disabled));
       assert.equal(sent.length, proofs);
@@ -198,7 +196,6 @@ module.exports = async function connections(browser) {
       await page.evaluate(() => (document.documentElement.style.fontSize = ''));
       await page.setViewportSize({ width: 800, height: 360 });
     }
-    await act('dialog-language').click();
     await act('switch-candidate').press('Enter');
     await review.getByText(/Результат замены неизвестен/).waitFor();
     assert.deepEqual(switched.sort(), ['edge', 'local']);

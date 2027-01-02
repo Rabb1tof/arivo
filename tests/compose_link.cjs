@@ -253,11 +253,7 @@ module.exports = async function composeLink(browser) {
   await page.route(base + 'auth/language', (r) => r.fulfill({ json: r.request().postDataJSON() }));
   const dialog = by('dialog[open]');
   const changeLanguage = async (tag) => {
-    const selector = dialog.locator('[data-action=dialog-language]');
-    await selector.click();
-    await dialog.locator('[data-action=choose-language][data-id=' + tag + ']').click();
-    await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
-    await selector.click();
+    await require('./dialog_language.cjs')(page, tag);
     assert.equal(
       await page.evaluate(async () => (await import('/language.js')).languageDiagnostics().missing),
       0,

@@ -181,14 +181,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       'dialog [data-form=dependency-approve] [type=submit]',
     ).elementHandle();
     const inspected = checks.length;
-    await act('dialog-language').click();
     for (const [tag, word] of [
       ['de', 'Update bestätigen'],
       ['en', 'Confirm update'],
       ['ru', 'Подтвердить обновление'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, tag);
       assert.equal(await approval.innerText(), word);
       assert.equal(actions.length, 0);
       assert.equal(checks.length, inspected);
@@ -218,7 +216,6 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       await page.evaluate(() => (document.documentElement.style.fontSize = ''));
       await page.setViewportSize(wide);
     }
-    await act('dialog-language').click();
     await submit('dependency-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Ветка изменилась' }).waitFor();
     assert.equal(actions.length, 1);

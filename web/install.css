@@ -1,4 +1,14 @@
-/* This sheet is loaded only with the first-run walkthrough. */
+/* A native GET works even when an interrupted module import prevents
+   the application and its translated recovery actions from starting. */
+#initial-retry {
+  animation: initial-retry 0s 4s backwards;
+  text-align: center;
+}
+@keyframes initial-retry {
+  from {
+    visibility: hidden;
+  }
+}
 .first-run #head,
 .first-run #side,
 .first-run .mask {
@@ -40,9 +50,10 @@
   color: #fff;
   min-height: clamp(145px, 19vh, 176px);
   display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  align-content: center;
   gap: 14px;
   padding: 24px 36px;
   position: relative;
@@ -616,6 +627,21 @@
   user-select: all;
 }
 
+.shell:has(.no-servers) #side,
+.shell:has(.no-servers) #head {
+  display: none;
+}
+.shell:has(.no-servers) main {
+  margin-left: 0;
+  padding-block: 0;
+}
+#view:has(.no-servers) {
+  min-height: 100svh;
+  align-content: center;
+}
+.no-servers .actions {
+  justify-content: center;
+}
 .language-picker {
   min-width: 0;
   display: grid;
@@ -625,6 +651,8 @@
 .language-picker strong {
   display: flex;
   align-items: center;
+  justify-content: center;
+  font-size: 0.875rem;
   gap: 8px;
 }
 .language-options {
@@ -678,44 +706,48 @@
   min-inline-size: 0;
   flex: 1 1 130px;
 }
-[data-dialog-languages]:not([hidden]) {
-  margin-block-end: 14px;
-}
-.fr-cover .language-picker {
-  width: fit-content;
+.entry-language {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
   max-width: 100%;
+  margin-inline-start: auto;
+}
+.entry-language > svg {
+  position: absolute;
+  inset-inline-start: 10px;
+  pointer-events: none;
+}
+.entry-language select {
+  width: auto;
+  max-width: 100%;
+  min-height: 38px;
+  padding: 8px 29px 8px 33px;
+  font-size: 0.875rem;
+  font-weight: 550;
   color: #fff;
+  cursor: pointer;
+  background-color: #10141dcf;
+  background-position: right 8px center;
+  border-color: #ffffff42;
 }
-.fr-cover .language-options {
-  background: #10141de8;
-  border-color: #ffffff30;
+.entry-language select:hover {
+  background-color: #10141df2;
+  border-color: #ffffff7a;
 }
-.fr-cover .language-options button {
-  color: #e4e9f4;
-}
-.fr-cover .language-options button:hover {
-  background: #ffffff1a;
-}
-.fr-cover .language-options button[aria-pressed='true'] {
-  color: #171923;
-  background: #f6f7fb;
-  box-shadow: none;
+.entry-language select:focus-visible {
+  outline-color: #fff;
 }
 .fr-cover .language-status {
-  padding: 5px 9px;
+  flex-basis: 100%;
+  padding: 6px 10px;
   border-radius: 8px;
   background: #0f111bdd;
+  overflow-wrap: anywhere;
 }
 .fr-cover .language-status small {
   color: #f2f4ff;
-}
-@media (min-width: 720px) {
-  .fr-cover:has(.language-picker) {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-  }
 }
 @media (max-width: 530px) {
   .language-options button {

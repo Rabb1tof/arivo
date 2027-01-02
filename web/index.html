@@ -38,7 +38,14 @@
       <aside id="side" aria-label="Navigation"></aside>
       <main>
         <header id="head"></header>
-        <div id="view"><div class="muted" role="status">Connecting to Arivo…</div></div>
+        <div id="view">
+          <div class="col">
+            <div class="muted" role="status">Connecting to Arivo…</div>
+            <form id="initial-retry" method="get">
+              <button type="submit" class="btn">Reload Arivo</button>
+            </form>
+          </div>
+        </div>
         <div id="deploy-dock" role="status" aria-live="polite" hidden></div>
       </main>
     </div>

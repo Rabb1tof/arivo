@@ -21,15 +21,7 @@ module.exports = async function eventLanguages(browser) {
     await by('dialog[open]').waitFor({ state: 'hidden' });
   };
   const calls = [];
-  const set = async (tag) => {
-    await by('dialog [data-action=choose-language][data-id=' + tag + ']').press('Enter');
-    await by('html[lang=' + tag + '] dialog [aria-pressed=true][data-id=' + tag + ']').waitFor();
-  };
-  const display = async (tag) => {
-    await act('account').click();
-    await set(tag);
-    await close();
-  };
+  const display = (tag) => require('./draft_language.cjs')(page, tag);
   const reply = (op, fn) =>
     page.route(origin + '/api/v1/' + op, (r) => {
       const data = r.request().postDataJSON();
@@ -164,15 +156,14 @@ module.exports = async function eventLanguages(browser) {
     await record.locator('summary').click();
     assert.equal(await title.innerText(), event.message);
     assert.equal(await record.locator('[data-action=notice-open]').innerText(), 'View templates');
-    await act('dialog-language').click();
-    await set('ru');
+    await require('./dialog_language.cjs')(page, 'ru');
     assert.equal(
       await title.innerText(),
       'Доступен каталог шаблонов ' + literal + ' · 2 изменения',
     );
     assert.equal(await record.locator('[data-action=notice-open]').innerText(), 'К шаблонам');
     assert.match(await by('[data-notice=event-70]').innerText(), /Исходный текст/);
-    await set('de');
+    await require('./dialog_language.cjs')(page, 'de');
     assert.equal(await record.locator('[data-action=notice-open]').innerText(), 'Zu den Vorlagen');
     assert.match(await title.innerText(), /Vorlagenkatalog/);
     assert.equal(await record.locator('.notice-full').getAttribute('lang'), 'en');
@@ -189,7 +180,6 @@ module.exports = async function eventLanguages(browser) {
       ).length,
       0,
     );
-    await act('dialog-language').click();
     await page.setViewportSize({ width: 320, height: 780 });
     assert.ok(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await captureScreen(page, 'language-event-320-de');

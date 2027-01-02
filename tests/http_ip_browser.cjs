@@ -19,7 +19,7 @@ async function run() {
     const warning = by('#firstRunForm [role=alert]');
     await warning.filter({ hasText: 'without encryption' }).waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'en');
-    await by('[data-language-picker=login] [data-action=choose-language][data-id=ru]').click();
+    await by('[data-language-picker=login] select').selectOption('ru');
     await warning.filter({ hasText: 'без шифрования' }).waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'ru');
     await by('[name=name]').fill(name);

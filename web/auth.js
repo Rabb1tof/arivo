@@ -1,6 +1,6 @@
 import { $, html, paint, form, field, on, onForm, button, icon, help } from './components.js';
 import { auth, setSession, signedIn, clearSession, startupRead } from './client.js';
-import { languagePicker, accountLanguage } from './language-picker.js';
+import { entryHeader, accountLanguage } from './language-picker.js';
 import { phrase, setText, MessageError, errorText } from './language.js';
 let setup, status;
 
@@ -53,10 +53,7 @@ export async function credential(options, create) {
 function frame(title, body, step = 0) {
   const steps = [phrase('auth.owner'), phrase('auth.method')];
   return html`<section class="fr-box ${step ? '' : 'sign-in'}">
-    <div class="fr-cover">
-      <div class="fr-word"><img alt="" width="42" height="42" src="/panel.svg" /><b>Arivo</b></div>
-      ${languagePicker('login')}
-    </div>
+    ${entryHeader('login')}
     <div class="${step ? 'fr-work' : ''}">
       ${
         step

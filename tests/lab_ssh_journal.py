@@ -23,12 +23,20 @@ from lab_ssh_https import https_panel
 WRITER = r"""
 import ctypes
 import socket
+import sys
 import time
 assert ctypes.CDLL(None).prctl(15, b"sshd", 0, 0, 0) == 0
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
     sender.connect("/run/systemd/journal/socket")
     def write(line):
         sender.send(("SYSLOG_IDENTIFIER=arivo-journal-fixture\nMESSAGE=" + line + "\n").encode())
+    if "other" in sys.argv:
+        for i in range(1100):
+            write("Accepted publickey for root from 192.0.2.17 port 43003 ssh2")
+            if i % 100 == 99:
+                time.sleep(.025)
+        time.sleep(.5)
+        sys.exit(0)
     for i in range(1100):
         write(f"Failed password for root from 192.0.2.17 port {30000+i} ssh2")
         if i % 100 == 99:
@@ -72,7 +80,14 @@ ExecStart=/usr/bin/python3 -I -B {path}
             root("systemctl", "daemon-reload")
             assert root("systemctl", "show", "-p", "FragmentPath", "--value", name) == unit
             root("systemctl", "start", name)
+            # A matching process name in a different unit is not an SSH login.
+            unrelated = "arivo-lab-journal-" + uuid.uuid4().hex + ".service"
+            root("systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unrelated,
+                 "--uid=nobody", "/usr/bin/python3", "-I", "-B", path, "other")
             root("journalctl", "--sync")
+            noise = root("journalctl", "--no-pager", "-o", "cat",
+                         "_SYSTEMD_UNIT=" + unrelated, "_COMM=sshd")
+            assert noise.count("port 43003") == 1100
             end = int(time.time())
             print("journal fixture interval", start, end, flush=True)
             def sample(label, limit, *args):
@@ -94,9 +109,16 @@ ExecStart=/usr/bin/python3 -I -B {path}
 
             fixed = ["--unit=" + name, "--since=@" + str(start), "--until=@" + str(end)]
             sample("whole unit", 1500, "--unit=" + name)
-            sources = ["--unit=ssh.service", "--unit=sshd.service", "--unit=ssh@*.service"]
-            sample("security", 120, "--since", "-24h", *sources)
-            sample("alerts", 1025, "--since", "@" + str(start), *sources)
+            sources = ["_SYSTEMD_UNIT=ssh.service", "_SYSTEMD_UNIT=sshd.service",
+                       "+", "_SYSTEMD_SLICE=system-ssh.slice",
+                       "+", "_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"]
+            sample("unfiltered security candidates", 120, "--since", "-24h", *sources)
+            sample("unfiltered alert candidates", 1025, "--since", "@" + str(start), *sources)
+            selected = root("journalctl", "--no-pager", "--reverse", "--output=json",
+                            "--output-fields=MESSAGE,_SYSTEMD_UNIT", "--lines=1220",
+                            "--since", "@" + str(start), *sources)
+            print("journal newest 1220 candidates including unrelated rows",
+                  len(selected.encode()), "bytes", flush=True)
             checks = [(n,sample("fixed", n, *fixed)) for n in (120,240,500,1025,1500)]
             for limit,(size,accepted,ordered) in checks:
                 assert (size == limit if limit <= 1025 else 1112 <= size <= limit), (limit,size)
@@ -124,7 +146,8 @@ def check(panel, node, start):
         assert events[0]["method"].startswith("SSH · ")
     request = dict(since=start, journal=True, keys=False, login_names=True)
     observed = call("ssh-protection-sample", **request, failure_details=True)
-    assert observed["partial"] and len(observed["journal"]) <= 1024
+    # 1024 trusted rows, with five pairs of records each describing one event.
+    assert observed["partial"] and len(observed["journal"]) == 1019
     assert sum(v["accepted"] for v in observed["journal"]) == 2
     assert sum(v.get("invalid", False) for v in observed["journal"]) == 5
     assert "fixture-invalid" not in json.dumps(observed)

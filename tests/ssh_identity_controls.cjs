@@ -260,14 +260,26 @@ module.exports = async function sshIdentityControls(browser) {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     await page.setViewportSize({ width: 320, height: 680 });
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
     for (const [tag, title] of [
       ['de', 'Öffentlichen Schlüssel senden'],
       ['en', 'Send public key'],
       ['ru', 'Передать публичный ключ'],
     ]) {
-      await by(
-        '[data-language-picker=invitation] [data-action=choose-language][data-id=' + tag + ']',
-      ).press('Enter');
+      await by('[data-language-picker=invitation] select').press('Enter');
+      assert(
+        await by('#arivo-choices').evaluate((list) => {
+          const bounds = list.getBoundingClientRect();
+          return (
+            bounds.top >= 0 &&
+            bounds.bottom <= innerHeight &&
+            bounds.left >= 0 &&
+            bounds.right <= innerWidth
+          );
+        }),
+        'language list remains visible after scrolling the invitation',
+      );
+      await by('#arivo-choices [role=option][lang=' + tag + ']').click();
       await by(
         'html[lang=' + tag + '] [data-language-picker=invitation] [aria-busy=false]',
       ).waitFor();

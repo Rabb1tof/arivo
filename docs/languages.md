@@ -10,11 +10,11 @@ English is the default in builds with language support. Choose **English**, **Р
 
 ## Before and after sign-in
 
-On the setup or sign-in page, choose a language before entering anything. This choice lasts until sign-in. A public SSH invitation has its own temporary choice, even if you previously used the same tab for the panel.
+On the setup or sign-in page, open the language list beside the Arivo logo. You can switch languages without losing what you typed. This choice lasts until sign-in. A public SSH invitation has its own temporary choice, even if you previously used the same tab for the panel.
 
-After sign-in, open **Profile → Display language** or select the current language in the sidebar. This also works for a member with no assigned servers. Choose a language and wait for confirmation. The panel saves it for your account, including when you sign in on another device. If a change fails, check connectivity and choose **Try again**. A language change neither submits the current form nor confirms a pending operation.
+After sign-in, select the current language near the bottom of the sidebar. In a collapsed sidebar, use the **Display language** icon. On a phone, open the menu first. Members without assigned servers can choose a language on the empty screen. Choose a language and wait for confirmation. The panel saves it for your account, including when you sign in on another device. If a change fails, check connectivity and choose **Try again**. A language change neither submits the current form nor confirms a pending operation.
 
-On an upgraded installation with no saved choice, sign-in starts in English. Select **Русский** on that screen if needed, then select it in your profile after signing in. The account preference takes precedence over the temporary choice. Signing out clears the account view. Another person can use the same device without inheriting your language.
+On an upgraded installation with no saved choice, sign-in starts in English. Select **Русский** on that screen if needed, then select it in the sidebar after signing in. The account preference takes precedence over the temporary choice. Signing out clears the account view. Another person can use the same device without inheriting your language.
 
 ## Set a destination language
 

@@ -413,12 +413,7 @@ async function run(browser) {
       ['en', 'Server ports'],
       ['ru', 'Порты сервера'],
     ]) {
-      await child.locator('[data-action=dialog-language]').press('Enter');
-      await child.locator('[data-action=choose-language][data-id=' + tag + ']').press('Enter');
-      await by(
-        'html[lang=' + tag + '] .firewall-review [data-language-picker] [aria-busy=false]',
-      ).waitFor();
-      await child.locator('[data-action=dialog-language]').press('Enter');
+      await chooseInDialog(page, tag);
       assert.equal(await child.getAttribute('aria-label'), title);
       assert((await child.innerText()).includes('80, 443'));
       assert(await parent.evaluate((el) => el.elements.port.value === '8181'));
@@ -443,14 +438,7 @@ async function run(browser) {
       ],
       ['ru', 'UFW разрешает подключения с любых IPv4-адресов к 192.0.2.2 по TCP · порты 80, 443.'],
     ]) {
-      if ((await by('html').getAttribute('lang')) !== tag) {
-        await child.locator('[data-action=dialog-language]').press('Enter');
-        await child.locator('[data-action=choose-language][data-id=' + tag + ']').press('Enter');
-        await by(
-          'html[lang=' + tag + '] .firewall-review [data-language-picker] [aria-busy=false]',
-        ).waitFor();
-        await child.locator('[data-action=dialog-language]').press('Enter');
-      }
+      await chooseInDialog(page, tag);
       assert.equal(await applied.innerText(), message);
       assert.equal(api.commands('route-firewall').filter((row) => row.confirmation).length, 1);
     }

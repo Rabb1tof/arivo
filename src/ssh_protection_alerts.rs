@@ -1360,7 +1360,7 @@ mod tests {
             let port = 50000 + n;
             let mut add = |at: i64, msg: String| {
                 if at >= start {
-                    lines.push(json!({"_COMM":"sshd","_BOOT_ID":"1".repeat(32),
+                    lines.push(json!({"_COMM":"sshd","_SYSTEMD_UNIT":"ssh.service","_BOOT_ID":"1".repeat(32),
                         "_PID":(500+n).to_string(),"__REALTIME_TIMESTAMP":(at*1_000_000).to_string(),"MESSAGE":msg}).to_string());
                 }
             };
@@ -1431,7 +1431,7 @@ mod tests {
             let port = 41110 + i;
             let mut add = |message: String| {
                 lines.push(
-                    json!({"_COMM":"sshd","_BOOT_ID":"1".repeat(32),
+                    json!({"_COMM":"sshd","_SYSTEMD_UNIT":"ssh@fixture.service","_BOOT_ID":"1".repeat(32),
                 "_PID":(500+i).to_string(),"__REALTIME_TIMESTAMP":((at+i)*1_000_000).to_string(),
                 "MESSAGE":message})
                     .to_string(),

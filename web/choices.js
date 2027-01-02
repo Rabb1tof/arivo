@@ -12,7 +12,10 @@ function dismiss(restore = true) {
   list.remove();
   select.removeAttribute('aria-expanded');
   select.removeAttribute('aria-controls');
-  if (restore && select.isConnected) select.focus({ preventScroll: true });
+  if (restore && select.isConnected) {
+    const box = select.getBoundingClientRect();
+    select.focus({ preventScroll: box.top >= 0 && box.bottom <= innerHeight });
+  }
 }
 function focusOption(index, scroll = true) {
   const { list, options } = active;
@@ -79,8 +82,10 @@ function open(select) {
   const up = below < Math.min(250, list.scrollHeight) && above > below;
   list.style.width = width + 'px';
   list.style.left = Math.max(10, Math.min(box.left, innerWidth - width - 10)) + 'px';
-  list.style.maxHeight = Math.max(44, Math.min(320, up ? above : below)) + 'px';
-  list.style[up ? 'bottom' : 'top'] = (up ? innerHeight - box.top + 6 : box.bottom + 6) + 'px';
+  // The keyboard can reopen a still-focused select after it has scrolled off screen.
+  const offset = Math.max(10, up ? innerHeight - box.top + 6 : box.bottom + 6);
+  list.style.maxHeight = Math.max(44, Math.min(320, innerHeight - offset - 8)) + 'px';
+  list.style[up ? 'bottom' : 'top'] = offset + 'px';
   const abort = new AbortController();
   active = { select, list, options, enabled, abort, prefix: '', typed: 0 };
   list.focus({ preventScroll: true });

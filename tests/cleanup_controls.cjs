@@ -240,7 +240,7 @@ module.exports = async function run(browser) {
     const beforePreview = previews.length;
     try {
       await Promise.all([page.waitForRequest(endpoint), button.click()]);
-      await action('account').click();
+      await action('account-language').click();
       await by('dialog [data-action=choose-language][data-id=de]').click();
       await by('html[lang=de] dialog [data-language-picker] [aria-busy=false]').waitFor();
       assert.equal(await button.innerText(), 'Dateien werden geprüft…');
@@ -253,10 +253,7 @@ module.exports = async function run(browser) {
     await by('dialog [data-clean-preview]').waitFor();
     assert.equal(previews.length, beforePreview + 1);
     assert.equal(await button.innerText(), 'Platz freigeben');
-    await action('dialog-language').click();
-    await by('dialog [data-action=choose-language][data-id=ru]').click();
-    await by('html[lang=ru] dialog [data-language-picker] [aria-busy=false]').waitFor();
-    await action('dialog-language').click();
+    await require('./dialog_language.cjs')(page, 'ru');
     assert.equal(await button.innerText(), 'Освободить место');
     await by('[data-clean-preview]')
       .getByText(/worker.log/)
@@ -287,14 +284,12 @@ module.exports = async function run(browser) {
     await image('cleanup-auto-320');
     const before = previews.length;
     const verified = await by('dialog [data-draft]').elementHandle();
-    await action('dialog-language').click();
     for (const [lang, alert] of [
       ['de', 'keine weitere Bestätigung'],
       ['en', 'no further confirmation'],
       ['ru', 'Дополнительного подтверждения не будет'],
     ]) {
-      await by('dialog [data-action=choose-language][data-id=' + lang + ']').click();
-      await by('html[lang=' + lang + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await require('./dialog_language.cjs')(page, lang);
       assert((await verified.innerText()).includes(alert));
       assert.equal(await field('days4').inputValue(), '31');
       assert.equal(await field('at').inputValue(), '17:47');
@@ -302,7 +297,6 @@ module.exports = async function run(browser) {
       assert.equal(saves.length, 1);
       assert.equal(api.commands('cleanup-run').length, 0);
     }
-    await action('dialog-language').click();
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.equal(saves.length, 2);
@@ -389,7 +383,6 @@ module.exports = async function run(browser) {
       }
       await action('remove-files').click();
       const confirmation = await action('confirm').elementHandle();
-      await action('dialog-language').click();
       for (const [tag, actionName, scope] of [
         [
           'en',
@@ -403,10 +396,7 @@ module.exports = async function run(browser) {
         ],
         ['ru', 'Удалить безвозвратно', i ? 'всех служб, включая SSH' : 'текущая страница'],
       ]) {
-        await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-        await by(
-          'html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]',
-        ).waitFor();
+        await require('./dialog_language.cjs')(page, tag);
         assert.equal(await confirmation.innerText(), actionName);
         assert((await by('dialog').innerText()).includes(scope));
         if (i) {
@@ -434,7 +424,6 @@ module.exports = async function run(browser) {
         await image('cleanup-confirm-' + tag + '-' + i);
         await page.evaluate(() => (document.documentElement.style.fontSize = ''));
       }
-      await action('dialog-language').click();
       await action('confirm').click();
       await action('cleanup-verify').waitFor();
       assert.equal(await action('confirm').count(), 0);

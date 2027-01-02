@@ -90,10 +90,7 @@ module.exports = async function packageLanguages(browser) {
     return r.fulfill({ status: 400, json: { error: 'E_APT · <unsafe> demo.service' } });
   });
   const change = async (tag) => {
-    await by('dialog [data-action=dialog-language]').click();
-    await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-    await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
-    await by('dialog [data-action=dialog-language]').click();
+    await require('./dialog_language.cjs')(page, tag);
   };
   const size = async (tag) => {
     await page.setViewportSize({ width: 320, height: 680 });

@@ -197,6 +197,12 @@ async function check(res, sentWith) {
     },
   );
 }
+// Preserve the original error for writes, where it can mean an unknown
+// outcome. Only a failed page load may offer automatic recovery.
+function interrupted(error) {
+  if (error instanceof TypeError || error instanceof SyntaxError) error.transportError = true;
+  throw error;
+}
 export async function request(path, data = {}, signal, keepalive = false, task = false, language) {
   const sentWith = token;
   const res = await fetch(apiPath(path), {
@@ -210,9 +216,12 @@ export async function request(path, data = {}, signal, keepalive = false, task =
     signal,
     keepalive,
     credentials: 'same-origin',
-  });
+  }).catch(interrupted);
+  signal?.throwIfAborted();
   await check(res, sentWith);
-  return res.json();
+  const result = await res.json().catch(interrupted);
+  signal?.throwIfAborted();
+  return result;
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
 export const call = (name, payload = {}, signal, node = state.node, keepalive = false, language) =>
@@ -246,25 +255,61 @@ export const mutate = (name, data = {}, node = state.node, options = {}) =>
     node,
     options.keepalive,
   );
-export const auth = (name, payload = {}) => request('auth/' + name, payload);
+export const auth = (name, payload = {}, signal) => request('auth/' + name, payload, signal);
 export function stream(resource, receive, disconnected, node = state.node) {
-  const abort = new AbortController();
-  const selectedNode = state.node;
-  const { signal } = abort;
+  const selectedNode = state.node,
+    session = token;
+  let link,
+    timer,
+    closed = false;
+  const current = () => !closed && session && session === token && selectedNode === state.node;
+  function stop() {
+    clearTimeout(timer);
+    link?.abort();
+  }
+  function reconnect(error) {
+    stop();
+    if (!current()) return;
+    disconnected?.(error);
+    if (current() && error.status !== 403) timer = setTimeout(follow, 3000);
+  }
+  // The panel sends a comment every 12 s for metrics and 8 s for logs.
+  // Comments prove transport liveness, never the freshness of a sample.
+  function waitForBytes(denied = false) {
+    clearTimeout(timer);
+    // A missing body must not turn a known refusal into a reconnect loop.
+    // Give the server a short chance to provide its specific explanation.
+    timer = setTimeout(
+      () =>
+        reconnect(
+          denied
+            ? Object.assign(new MessageError(phrase('access.denied')), { status: 403 })
+            : new MessageError(phrase('client.stream_stopped')),
+        ),
+      denied ? 3000 : 45000,
+    );
+  }
   async function follow() {
+    if (!current()) return;
+    link = new AbortController();
+    const { signal } = link;
+    waitForBytes();
     try {
-      const sentWith = token;
       const res = await fetch(apiPath('nodes/' + encodeURIComponent(node) + '/' + resource), {
         headers: headers(),
         signal,
         credentials: 'same-origin',
       });
-      await check(res, sentWith);
+      if (signal.aborted || !current()) return;
+      if (res.status === 403) waitForBytes(true);
+      await check(res, session);
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = '';
       for (;;) {
         const { done, value } = await reader.read();
+        if (signal.aborted || !current()) return;
         if (done) break;
+        waitForBytes();
         pending += value;
         const packets = pending.split('\n\n');
         pending = packets.pop();
@@ -273,18 +318,16 @@ export function stream(resource, receive, disconnected, node = state.node) {
           if (line && !signal.aborted) receive(JSON.parse(line.slice(5)));
         }
       }
-      if (!signal.aborted) throw new MessageError(phrase('client.stream_stopped'));
+      throw new MessageError(phrase('client.stream_stopped'));
     } catch (error) {
-      if (signal.aborted) return;
-      disconnected?.(error);
-      if (token && selectedNode === state.node)
-        setTimeout(() => {
-          if (!signal.aborted) follow();
-        }, 3000);
+      if (!signal.aborted) reconnect(error);
     }
   }
   follow();
-  return () => abort.abort();
+  return () => {
+    closed = true;
+    stop();
+  };
 }
 export function backgroundRefresh() {
   window.dispatchEvent(new Event('background-refresh'));
@@ -298,19 +341,58 @@ export function refresh() {
   window.dispatchEvent(new Event('refresh'));
 }
 
+export class ReadError extends MessageError {}
+
+// Limit only the reads required to show a page. A successful view retains
+// its normal lifetime signal. No deadline is imposed on later actions.
+export async function readWithin(scope, milliseconds, read) {
+  const { signal } = scope;
+  signal.throwIfAborted();
+  let cancel;
+  const stopped = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+  const timer = setTimeout(
+    () => scope.abort(new ReadError(phrase('connection.timeout'))),
+    milliseconds,
+  );
+  try {
+    return await Promise.race([read(signal), stopped]);
+  } catch (error) {
+    if (error.transportError) throw new ReadError(phrase('connection.incomplete'));
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 // Both switching engines and adding/removing local ports can restart the
 // panel listener. Retry only bootstrap reads in the same signed-in tab.
-export async function startupRead(path, active = () => true) {
+export async function startupRead(path, active = () => true, signal) {
+  async function attempt(milliseconds) {
+    signal?.throwIfAborted();
+    const scope = new AbortController();
+    const cancel = () => scope.abort();
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await readWithin(scope, milliseconds, (limited) => request(path, {}, limited));
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
   const marker = () =>
     proxyTransition('local')?.request_id || savedJobs().find(([, node]) => node === 'local')?.[0];
   const id = signedIn() && marker();
-  if (!id || !['auth/status', 'panel/nodes', 'panel/settings'].includes(path)) return request(path);
+  if (!id || !['auth/status', 'panel/nodes', 'panel/settings'].includes(path))
+    return attempt(15000);
   const session = token;
   const current = () => active() && token === session && marker() === id;
   const until = performance.now() + 60000;
   for (let delay = 500; ; delay = Math.min(delay * 2, 3000)) {
     try {
-      return await request(path, {}, AbortSignal.timeout(5000));
+      return await attempt(5000);
     } catch (error) {
       if (
         !current() ||

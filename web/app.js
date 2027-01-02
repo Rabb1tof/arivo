@@ -12,7 +12,6 @@ import {
   help,
   toast,
   close,
-  segmented,
   tabs,
   initActions,
   dialog,
@@ -30,9 +29,11 @@ import {
   refresh,
   rememberNode,
   startupRead,
+  ReadError,
+  readWithin,
 } from './client.js';
 import { showLogin } from './auth.js';
-import { languagePicker, startLanguages } from './language-picker.js';
+import { languageButton, languagePicker, startLanguages } from './language-picker.js';
 import {
   currentLocale,
   availableLocales,
@@ -79,9 +80,9 @@ import { infrastructure } from './infrastructure.js';
 import { sshUsers } from './ssh-users.js';
 import { profileButton, openSshOffer } from './ssh-identity.js';
 import { linuxAccounts } from './linux-accounts.js';
-import { serverSelector, updateConnection, nextSection } from './server-nav.js';
+import { serverSelector, updateConnection, nextSection, quickActions } from './server-nav.js';
 import { nodeName } from './targets.js';
-import { accessHelp, accessIssue, resolvePermissions } from './server-access.js';
+import { resolvePermissions } from './server-access.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
@@ -246,8 +247,11 @@ function sectionLinks() {
 let generation = 0,
   bootstrapped = false,
   refreshPending = false,
+  interruptedRead = false,
+  accessDenied = false,
   controller,
   stopStream,
+  resumeStream,
   dispose;
 const alive = () => signedIn() && !document.hidden;
 const mark = () =>
@@ -319,19 +323,7 @@ function navigation() {
         >
           ${icon('info', 19)}<span class="navCaption">${phrase('navigation.about')}</span>
         </button>
-        <button
-          class="navitem"
-          data-rail="${phrase('language.display')}"
-          aria-label="${phrase('language.display')}"
-          data-action="account-language"
-        >
-          ${icon('language', 19)}<span
-            class="navCaption"
-            lang="${currentLocale()}"
-            data-current-language
-            >${availableLocales('panel').find((l) => l.tag === currentLocale())?.nativeName}</span
-          >
-        </button>
+        ${languageButton()}
         <button class="profile" data-action="account" title="${phrase('language.profile')}">
           <div class="avatar">${state.owner.charAt(0).toUpperCase()}</div>
           <div class="trunc">${state.owner}<br /><small>${roleLabel()}</small></div>
@@ -355,17 +347,6 @@ function navigation() {
       '',
       'icon',
     );
-  const mode = segmented(
-    phrase('navigation.mode'),
-    'mode',
-    [
-      ['overview', phrase('navigation.charts'), 'overview'],
-      ['panorama', phrase('navigation.panorama'), 'scenic'],
-      ['compact', phrase('navigation.table'), 'table'],
-    ],
-    state.mode,
-    'mode',
-  );
   const nodeLink = html`<button
     class="miniNode"
     title="${host}"
@@ -374,22 +355,6 @@ function navigation() {
   >
     ${icon('server', 16)}<span class="trunc">${host}</span>
   </button>`;
-  const selectedNode = state.nodes.find((n) => n.id === state.node);
-  const permissions = selectedNode?.snapshot?.privileges?.enabled;
-  const sshIssue = accessIssue(permissions?.includes('ssh') ? 'ssh' : 'ssh-admin');
-  const gitIssue = accessIssue('connections');
-  const quick =
-    state.route === 'overview' && !isRestricted()
-      ? html`<div class="starter-actions actions" aria-label="${phrase('navigation.shortcuts')}">
-          ${button('arivo-versions', phrase('navigation.upgrade'), { symbol: 'rotate' })}
-          ${state.serverTools ? html`<span class="row g6">${button('find-linux-key', phrase('navigation.linux_ssh'), { symbol: 'terminal', disabled: !!sshIssue })}${accessHelp(sshIssue, phrase('navigation.linux_key'))}</span>` : ''}
-          <span class="row g6"
-            >${button('deploy-key', phrase('navigation.git_key'), { symbol: 'branch', disabled: !!gitIssue })}${accessHelp(gitIssue, phrase('navigation.git'))}</span
-          >
-          ${!state.member ? button('manage-api', phrase('navigation.keys'), { symbol: 'lock' }) : ''}
-          ${!state.serverTools ? html`<small class="break">${phrase('navigation.ssh_update', { host })}</small>` : ''}
-        </div>`
-      : '';
   paint(
     '#head',
     html`<div class="mobilebar">
@@ -401,12 +366,10 @@ function navigation() {
       <div class="pagebar">
         <div class="row headleft">
           <h1>${title}</h1>
+          ${bootstrapped && !accessDenied && state.route === 'overview' && !isRestricted() ? quickActions(state.nodes.find((n) => n.id === state.node)) : ''}
         </div>
-        <div class="row headright">
-          ${state.route === 'overview' && !isRestricted() ? mode : ''}${nodeLink}${operationButton()}${bell()}${themeSwitch()}
-        </div>
-      </div>
-      ${quick}`,
+        <div class="row headright">${nodeLink}${operationButton()}${bell()}${themeSwitch()}</div>
+      </div>`,
   );
   updateBadges();
 }
@@ -436,19 +399,62 @@ function showTip(event) {
 function reset() {
   generation++;
   refreshPending = false;
+  interruptedRead = false;
+  accessDenied = false;
   controller?.abort();
   stopStream?.();
   stopStream = null;
+  resumeStream = null;
   dispose?.();
   dispose = null;
   PlotProbe.hide();
   hideTip();
   document.body.classList.remove('open');
 }
+// Keep a slow read cancellable even when the previous page is inert or
+// the server picker is still waiting for the new node's permissions.
+function showWait(signal, action) {
+  let notice;
+  const timer = setTimeout(() => {
+    notice = document.createElement('div');
+    notice.className = 'page-wait card spread wrap';
+    paint(
+      notice,
+      html`<span class="break" role="status">${phrase('connection.waiting')}</span>
+        ${button(action, phrase('connection.retry'), { symbol: 'rotate' })}`,
+    );
+    $('#view').before(notice);
+  }, 3000);
+  const done = () => {
+    clearTimeout(timer);
+    notice?.remove();
+    signal.removeEventListener('abort', done);
+  };
+  signal.addEventListener('abort', done, { once: true });
+  return done;
+}
+
+function pageDeadline() {
+  // Remote reads normally get 25 s each, sometimes in sequence. Package
+  // queries get 220 s and SSH account checks can take 120 s on their own.
+  if (
+    state.route === 'ssh-users' ||
+    (state.route === 'updates' && state.id === 'system') ||
+    (state.route === 'components' && state.id === 'install')
+  )
+    return 240000;
+  return 60000;
+}
+
 // A Dashboard bookmark contains an explicit node ID and nothing else.
 // Keep it in memory only until sign-in completes.
 const dashboardNode = () => /^#traefik-dashboard\/([a-zA-Z0-9_-]{1,64})$/.exec(location.hash)?.[1];
 let requestedDashboard = dashboardNode();
+
+function bindNodeTarget() {
+  if (hasNodeTarget() && history.state?.arivoNode !== state.node)
+    history.replaceState({ arivoNode: state.node }, '', location.hash);
+}
 
 async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   // A tab can become visible before startup reads finish. Let start() render
@@ -462,10 +468,8 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
     return openNode(wanted, location.hash);
   if (!wanted && history.state?.arivoNode && history.state.arivoNode !== state.node)
     history.replaceState(null, '', '#overview');
-  if (hasNodeTarget()) history.replaceState({ arivoNode: state.node }, '', location.hash);
+  bindNodeTarget();
   const here = generation;
-  controller = new AbortController();
-  const { signal } = controller;
   const parts = location.hash
     .slice(1)
     .split('/')
@@ -504,6 +508,12 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   state.id = parts[1] || '';
   state.tab = parts[2] || '';
   applyAppearance();
+  // Reload privileges before restoring shortcuts on a retry or after
+  // selecting an offline server. A metric cannot establish permissions.
+  const checkAccess =
+    !nodesChecked &&
+    (refreshAccess || state.nodes.some((n) => n.id === state.node && n.online === false));
+  if (checkAccess) bootstrapped = false;
   navigation();
   const target = $('#view');
   target.setAttribute('aria-busy', 'true');
@@ -511,33 +521,30 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   // Keep the old page visible, but never let it accept another decision.
   // paint() replaces these children on both success and failure.
   for (const section of target.children) section.inert = true;
-  // Refresh owner privileges from nodes and member grants from my-access
-  // on an explicit retry, never from a late metric.
-  if (
-    !nodesChecked &&
-    (refreshAccess || state.nodes.some((n) => n.id === state.node && n.online === false))
-  )
-    return start(refreshAccess === 'permissions');
+  if (checkAccess) return start(refreshAccess === 'permissions');
+  controller = new AbortController();
+  const { signal } = controller;
+  const done = showWait(signal, 'retry');
   try {
-    const result = await (
+    const read =
       isRestricted() &&
-        ![
-          'settings',
-          'services',
-          'workload',
-          'logs',
-          'requests',
-          'infrastructure',
-          'ssh-users',
-          'linux-users',
-          'workflows',
-          'backups',
-          'proxy',
-          'traefik-dashboard',
-        ].includes(state.route)
+      ![
+        'settings',
+        'services',
+        'workload',
+        'logs',
+        'requests',
+        'infrastructure',
+        'ssh-users',
+        'linux-users',
+        'workflows',
+        'backups',
+        'proxy',
+        'traefik-dashboard',
+      ].includes(state.route)
         ? memberPage
-        : routes[state.route][1]
-    )(signal);
+        : routes[state.route][1];
+    const result = await readWithin(controller, pageDeadline(), read);
     if (here !== generation || !signedIn()) return;
     paint(
       target,
@@ -575,39 +582,62 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
       watchAge(s.ts);
       result.update?.(s);
     };
-    if (result.update && alive()) {
-      watchAge(state.snapshot?.ts);
-      const source = ['services', 'workload'].includes(state.route)
-        ? 'stream?services=1'
-        : 'stream';
-      const stop = stream(source, update, (error) => {
-        if (here === generation && error.status === 403 && result.accessLost) {
-          stopStream?.();
-          result.accessLost();
-          return;
-        }
-        // A reload closes the old stream before the document goes away.
-        // Allow one reconnect. Repeated failures must not postpone the warning.
-        if (lost || here !== generation || document.hidden) return;
-        lost = setTimeout(() => {
-          if (here !== generation || signal.aborted || document.hidden) return;
+    if (result.update) {
+      resumeStream = () => {
+        if (stopStream || !alive() || signal.aborted) return;
+        watchAge(state.snapshot?.ts);
+        const source = ['services', 'workload'].includes(state.route)
+          ? 'stream?services=1'
+          : 'stream';
+        const stop = stream(source, update, (error) => {
+          if (here === generation && error.status === 403) {
+            // Permission loss is not a transient network failure. Discard
+            // stale values and wait for an explicit fresh access check.
+            accessDenied = true;
+            stopStream?.();
+            resumeStream = null;
+            controller.abort();
+            $('#head .quick-actions')?.remove();
+            if (result.accessLost) result.accessLost();
+            else
+              paint(
+                target,
+                html`<div class="card page-error" role="alert">
+                  ${empty(errorText(error), button('retry', phrase('services.recheck')))}
+                </div>`,
+              );
+            return;
+          }
+          // A reload closes the old stream before the document goes away.
+          // Allow one reconnect. Repeated failures must not postpone the warning.
+          if (lost || here !== generation || document.hidden) return;
+          lost = setTimeout(() => {
+            if (here !== generation || signal.aborted || document.hidden) return;
+            clearTimeout(expiry);
+            state.online = false;
+            updateConnection(false);
+            const alert = $('#connection');
+            alert.hidden = false;
+            setText(alert, phrase('connection.lost'));
+            result.disconnected?.();
+          }, 4200);
+        });
+        stopStream = () => {
           clearTimeout(expiry);
-          state.online = false;
-          updateConnection(false);
-          const alert = $('#connection');
-          alert.hidden = false;
-          setText(alert, phrase('connection.lost'));
-          result.disconnected?.();
-        }, 4200);
-      });
-      stopStream = () => {
-        clearTimeout(expiry);
-        clearTimeout(lost);
-        stop();
+          clearTimeout(lost);
+          lost = undefined;
+          stop();
+        };
       };
+      resumeStream();
     }
   } catch (e) {
-    if (signal.aborted || !signedIn()) return;
+    if (here !== generation || !signedIn()) return;
+    // Promise.all may have failed while sibling reads are still blocked.
+    controller.abort();
+    interruptedRead = e instanceof ReadError;
+    accessDenied = e.status === 403;
+    if (accessDenied) $('#head .quick-actions')?.remove();
     target.removeAttribute('aria-busy');
     paint(
       target,
@@ -615,22 +645,27 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
         ${empty(errorText(e), html`<div class="actions">${button('retry', phrase('action.retry'), { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', phrase('navigation.to_servers'), { id: 'nodes', symbol: 'server' }) : button('go', phrase('navigation.to_overview'), { id: 'overview' })}</div>`)}
       </div>`,
     );
+  } finally {
+    done();
   }
 }
 async function start(probePermissions = false) {
   bootstrapped = false;
   const here = generation;
+  controller = new AbortController();
+  const { signal } = controller;
+  const done = showWait(signal, 'retry-start');
   let loading = true;
   try {
-    const activePage = () => loading && here === generation && signedIn();
-    const access = state.member ? await startupRead('panel/my-access', activePage) : null;
+    const activePage = () => loading && !signal.aborted && here === generation && signedIn();
+    const access = state.member ? await startupRead('panel/my-access', activePage, signal) : null;
     if (!activePage()) return;
     state.access = access;
     const [nodes, settings] = isRestricted()
       ? [access.nodes, {}]
       : await Promise.all([
-          startupRead('panel/nodes', activePage),
-          startupRead('panel/settings', activePage),
+          startupRead('panel/nodes', activePage, signal),
+          startupRead('panel/settings', activePage, signal),
         ]);
     if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
@@ -642,13 +677,17 @@ async function start(probePermissions = false) {
       if (!target) history.replaceState(null, '', '#overview');
       active = nodes.find((n) => n.local) || nodes[0];
       if (!active && isRestricted()) {
+        // A refresh can remove the last assigned server from an open panel.
+        $('#side').replaceChildren();
+        $('#head').replaceChildren();
+        setText($('title'), 'Arivo');
         $('#view').removeAttribute('aria-busy');
         paint(
           '#view',
           empty(
             phrase('account.no_servers'),
-            html`<div class="col">
-              ${languagePicker()}
+            html`<div class="col no-servers">
+              ${languagePicker('standalone')}
               <div class="actions">
                 ${profileButton()}${button('sign-out', phrase('account.sign_out'))}
               </div>
@@ -659,7 +698,7 @@ async function start(probePermissions = false) {
       }
       if (!active) throw new MessageError(phrase('connection.unavailable'));
     }
-    await resolvePermissions(active, controller?.signal, probePermissions === true);
+    await resolvePermissions(active, signal, probePermissions === true);
     if (!activePage()) return;
     state.node = active.id;
     rememberNode();
@@ -671,10 +710,14 @@ async function start(probePermissions = false) {
     await render({ nodesChecked: true });
   } catch (e) {
     if (here !== generation || !signedIn()) return;
+    // Discard any late reply from the other startup read, including a 401.
+    controller.abort();
+    interruptedRead = e instanceof ReadError;
     $('#view').removeAttribute('aria-busy');
     paint('#view', empty(errorText(e), button('retry-start', phrase('action.retry'))));
   } finally {
     loading = false;
+    done();
   }
 }
 function openNode(id, hash = '#overview') {
@@ -687,11 +730,24 @@ function openNode(id, hash = '#overview') {
   view.setAttribute('aria-busy', 'true');
   state.node = id;
   state.snapshot = null;
+  // Replace the previous picker, including its pending change handler.
+  // A second choice must be able to cancel the first before its reply.
+  bootstrapped = false;
+  navigation();
   if (fromServers) history.pushState(null, '', hash);
   else history.replaceState(null, '', hash);
+  // The fragment alone cannot identify a project across servers. Bind
+  // the selection before any pending access check can be interrupted by
+  // a reload. start() still checks membership before showing the target.
+  bindNodeTarget();
+  rememberNode();
   return start();
 }
 
+const dirtyView = () =>
+  $(
+    '#view form[data-edited]:not([data-pending]):not([data-form=request-filters]), #deploy-form[data-dirty]:not([data-pending])',
+  );
 function requestNode(id, hash, input) {
   const from = state.node;
   const target = state.nodes.find((n) => n.id === id);
@@ -700,9 +756,7 @@ function requestNode(id, hash, input) {
     toast(phrase('connection.changed'));
     return;
   }
-  const dirty = $(
-    '#view form[data-edited]:not([data-pending]):not([data-form=request-filters]), #deploy-form[data-dirty]:not([data-pending])',
-  );
+  const dirty = dirtyView();
   if (from !== id && dirty && !$('#modal').open) {
     confirmAction(
       phrase('navigation.switch_ask'),
@@ -738,7 +792,19 @@ const reloadAccess = () => render({ refreshAccess: true });
 on('retry', reloadAccess);
 on('refresh-limits', () => render({ refreshAccess: 'permissions' }));
 on('ssh-reload', reloadAccess);
-on('retry-start', start);
+function retryStart() {
+  reset();
+  paint('#view', html`<div class="muted" role="status">${phrase('startup.connecting')}</div>`);
+  return start();
+}
+on('retry-start', retryStart);
+window.addEventListener('online', () => {
+  // Only resume a failed page read. Never resubmit a form, an authorization
+  // failure or a command whose outcome may still be unknown.
+  if (!interruptedRead || !alive() || $('#modal').open || dirtyView()) return;
+  if (bootstrapped) reloadAccess();
+  else retryStart();
+});
 on('go', (page) => go(page));
 on('menu', () => document.body.classList.toggle('open'));
 on('mode', (mode) => {
@@ -805,12 +871,11 @@ on('about', () => {
   );
   updateGuide();
 });
-on('account-language', () => dialog(phrase('language.profile'), languagePicker()));
+on('account-language', () => dialog(phrase('language.display'), languagePicker()));
 on('account', () =>
   dialog(
     joinText(roleLabel(), ' · ', state.owner),
-    html`<div class="col">
-      ${languagePicker()}
+    html`<div class="col account-menu">
       ${button('go', phrase('account.access'), { id: 'settings', symbol: 'lock' })}
       ${profileButton()}
       ${button('sign-out', phrase('account.sign_out'))}${button('sign-out', state.member ? phrase('account.sign_out_all') : phrase('account.end_sessions'), { id: 'all', kind: 'danger' })}
@@ -846,6 +911,7 @@ onChange('node', (id, el) =>
     el,
   ),
 );
+$('#initial-retry')?.remove();
 initActions();
 watchBuild();
 initTasks(() => bootstrapped);
@@ -880,14 +946,19 @@ window.addEventListener('signed-in', () => {
 });
 window.addEventListener('signed-out', () => {
   requestedDashboard = null;
+  bootstrapped = false;
   reset();
   state.node = 'local';
   showLogin();
 });
 // Coalesce background work for this view without dismissing a dialog.
 function tryRefresh() {
-  if (!signedIn()) return;
+  if (!signedIn() || accessDenied) return;
   refreshPending = document.hidden || $('#modal').open;
+  if (!refreshPending && dirtyView()) {
+    resumeStream?.();
+    return;
+  }
   if (!refreshPending) refresh();
 }
 window.addEventListener('background-refresh', tryRefresh);
@@ -909,16 +980,17 @@ document.addEventListener('visibilitychange', () => {
     stopStream = null;
   } else if (
     refreshPending ||
-    [
-      'overview',
-      'monitor',
-      'usage',
-      'workload',
-      'traffic',
-      'project',
-      'project-metrics',
-      'services',
-    ].includes(state.route)
+    (!$('#view[aria-busy]') &&
+      [
+        'overview',
+        'monitor',
+        'usage',
+        'workload',
+        'traffic',
+        'project',
+        'project-metrics',
+        'services',
+      ].includes(state.route))
   )
     tryRefresh();
 });

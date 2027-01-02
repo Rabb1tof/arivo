@@ -821,13 +821,9 @@ pub(crate) async fn logged_in(timeout_secs: u64) -> Option<Vec<Value>> {
     Some(sessions(std::str::from_utf8(&bytes).ok()?))
 }
 async fn history(user: &str) -> Option<Vec<Value>> {
-    let bytes = output(
-        &mut broker::ssh_journal(240, "-24h", "MESSAGE"),
-        4,
-        1024 * 1024,
-    )
-    .await
-    .ok()?;
+    let bytes = broker::ssh_journal(240, "-24h", "MESSAGE", 4, 1024 * 1024)
+        .await
+        .ok()?;
     Some(
         bytes
             .split(|c| *c == b'\n')

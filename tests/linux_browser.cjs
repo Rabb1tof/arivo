@@ -232,6 +232,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   };
   try {
     await nav('overview');
+    await by('.quick-actions summary').click();
     await action('linux-open').click();
     await ready();
     await by('[name=linux-search]').fill('root');

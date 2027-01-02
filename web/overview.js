@@ -7,6 +7,7 @@ import {
   heading,
   icon,
   iconButton,
+  segmented,
   tabs,
   status,
   card,
@@ -21,7 +22,6 @@ import {
   toast,
 } from './components.js';
 import { state, call, panel, go, refresh } from './client.js';
-import { serverActions } from './server-nav.js';
 import { availability, attention } from './availability.js';
 import {
   metricCards,
@@ -142,15 +142,25 @@ export async function overview(signal) {
   state.snapshot = s;
   addPoint(points, s);
   const eventButton = button('go', phrase('overview.all_events'), { id: 'events' });
-  const view = html`${overviewTabs()} ${monitor ? '' : hero(s)}
-    ${
-      !monitor && state.serverTools
-        ? serverActions(
-            state.nodes.find((n) => n.id === state.node),
-            true,
-          )
-        : ''
+  const view = html`${
+      monitor
+        ? overviewTabs()
+        : html`<div class="overview-toolbar">
+            ${overviewTabs()}
+            ${segmented(
+              phrase('navigation.mode'),
+              'mode',
+              [
+                ['overview', phrase('navigation.charts'), 'overview'],
+                ['panorama', phrase('navigation.panorama'), 'scenic'],
+                ['compact', phrase('navigation.table'), 'table'],
+              ],
+              state.mode,
+              'mode',
+            )}
+          </div>`
     }
+    ${monitor ? '' : hero(s)}
     <section>
       ${monitor || state.mode === 'panorama' ? heading(phrase('overview.resources'), rangePicker()) : ''}
       <div id="metric-grid">${metricCards(s)}</div>

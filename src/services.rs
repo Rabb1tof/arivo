@@ -1164,19 +1164,73 @@ impl Node {
     pub async fn security(&self) -> Result<Value> {
         let mut items = self.db.events(None, 200).await?;
         items.retain(|e| e["kind"] == "security" || e["kind"] == "error" || e["actor"].is_string());
-        let mut available = false;
-        if let Ok(Value::Array(mut logs)) = self.broker.run(Task::Security).await {
-            available = true;
-            items.append(&mut logs);
+        let mut sources = false;
+        let mut ssh_unavailable = false;
+        match self.broker.run(Task::Security).await {
+            Ok(Value::Array(mut logs)) => {
+                sources = true;
+                items.append(&mut logs);
+            }
+            Ok(mut partial) if partial["ssh_unavailable"] == true => {
+                ssh_unavailable = true;
+                if let Some(logs) = partial["items"].as_array_mut() {
+                    items.append(logs);
+                }
+            }
+            _ => {}
         }
         items.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_i64().unwrap_or_default()));
-        Ok(json!({"sources":available,"items":items}))
+        let mut reply = json!({"sources":sources,"items":items});
+        if ssh_unavailable {
+            reply["ssh_unavailable"] = json!(true);
+        }
+        Ok(reply)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ssh_journal_failure_keeps_firewall_rows_and_is_not_an_empty_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broker.sock");
+        let db = crate::store::Store::open(&dir.path().join("db"))?;
+        let node = Node::new(db, dir.path().to_owned(), Some(path.clone()));
+        let listener = tokio::net::UnixListener::bind(path)?;
+        let rows = json!([{"kind":"firewall","ts":1}]);
+        for reply in [
+            json!({"ssh_unavailable":true,"items":rows}),
+            rows.clone(),
+            json!([]),
+        ] {
+            let executor = async {
+                let (mut client, _) = listener.accept().await?;
+                let task: Task = serde_json::from_slice(&broker::read_packet(&mut client).await?)?;
+                assert!(matches!(task, Task::Security));
+                broker::write_packet(&mut client, &serde_json::to_vec(&json!({"data":reply}))?)
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(executor, node.security())
+            })
+            .await??;
+            assert_eq!(result["sources"], reply.is_array());
+            assert_eq!(result["ssh_unavailable"], reply["ssh_unavailable"]);
+            assert_eq!(
+                result["items"],
+                if reply.is_array() {
+                    &reply
+                } else {
+                    &reply["items"]
+                }
+                .clone()
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn private_apps_recover_discovery_once_without_hiding_new_route_saves() -> Result<()> {

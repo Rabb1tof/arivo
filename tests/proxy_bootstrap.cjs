@@ -89,10 +89,21 @@ module.exports = async function proxyBootstrap(browser) {
       await gate;
       return r.fulfill({ status: 502, body: 'Gateway restarting' });
     });
+    // Let an already dispatched response arrive even after the failed
+    // bootstrap cancels its sibling. Check both cancellation and the late 502.
+    await page.addInitScript(() => {
+      const fetch = window.fetch;
+      window.fetch = (url, options) => {
+        if (url !== '/api/v1/panel/settings') return fetch(url, options);
+        window.settingsRead = options.signal;
+        return fetch(url, { ...options, signal: undefined });
+      };
+    });
     await hits(true);
     await page.reload({ waitUntil: 'domcontentloaded' });
     const retry = page.locator('[data-action=retry-start]');
     await retry.waitFor();
+    assert.ok(await page.evaluate(() => window.settingsRead.aborted));
     const late = page.waitForResponse(origin + '/api/v1/panel/settings');
     unblock();
     await (await late).finished();

@@ -1113,7 +1113,7 @@ export async function workload(signal) {
   };
 }
 export async function security(signal) {
-  const [{ items, sources }, info] = await Promise.all([
+  const [{ items, sources, ssh_unavailable }, info] = await Promise.all([
     call('security', {}, signal),
     call('security-summary', {}, signal).catch(() => null),
   ]);
@@ -1145,6 +1145,11 @@ export async function security(signal) {
           ).includes(q))
       );
     });
+    if (!sources && kind === 'ssh' && !list.length) {
+      visibleRows = undefined;
+      $('#security-list').replaceChildren();
+      return;
+    }
     if (visibleRows?.length === list.length && list.every((row, i) => row === visibleRows[i]))
       return;
     visibleRows = list;
@@ -1153,7 +1158,7 @@ export async function security(signal) {
   return {
     view: html`${heading(phrase('navigation.activity'), iconButton('retry', phrase('action.refresh'), 'rotate'), phrase('services.event_help'))}
       ${info ? html`<small>${phrase('services.logins', { accepted: info.accepted, denied: info.denied })}</small>` : ''}
-      ${!sources ? html`<div class="offline">${phrase('services.no_journal')}</div>` : ''}
+      ${!sources ? html`<div class="offline" role="status">${phrase(ssh_unavailable ? 'services.ssh_journal_incomplete' : 'services.no_journal')}</div>` : ''}
       <section class="card pad col">
         <div class="grid2">
           <select aria-label="${phrase('traffic.source')}" id="source-select">

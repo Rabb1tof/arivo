@@ -415,6 +415,34 @@ async function run(browser) {
     assert.equal(await by('.audit-row').count(), 1);
     assert.match(await by('.audit-row').innerText(), /192\.0\.2\.90.+443/);
     console.log('ok  browser_ssh_firewall_metadata_and_legacy_agent_without_summary');
+    await page.route(
+      origin + '/api/v1/nodes/edge/security',
+      (r) =>
+        r.fulfill({
+          json: {
+            sources: false,
+            ssh_unavailable: true,
+            items: [
+              { ts: 1770000000, kind: 'firewall', outcome: 'blocked', ip: '192.0.2.90', port: 443 },
+            ],
+          },
+        }),
+      { times: 1 },
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    const warning = by('#view .offline').filter({ hasText: 'Не удалось прочитать журнал SSH' });
+    await warning.waitFor();
+    await by('#source-select').selectOption('ssh');
+    assert.equal(await by('#security-list').innerText(), '');
+    assert(await warning.isVisible());
+    await by('#source-select').selectOption('firewall');
+    assert.match(await by('#security-list').innerText(), /192\.0\.2\.90/);
+    await by('#view [data-action=retry]').click();
+    await by('#security-list').filter({ hasText: 'alice' }).waitFor();
+    assert.equal(await warning.count(), 0);
+    console.log(
+      'ok  unavailable SSH history retains firewall events and a manual read restores it',
+    );
     await nav('nodes');
     await by('.fleet-summary').filter({ hasText: 'Вся инфраструктура' }).waitFor();
     assert.equal(await by('.fleet-value').count(), 4);
@@ -570,6 +598,34 @@ async function run(browser) {
     assert.equal(await open.getAttribute('href'), 'https://app.example.test');
     assert.equal(await open.getAttribute('target'), '_blank');
     assert.equal(await open.getAttribute('rel'), 'noopener noreferrer');
+    const originalSize = page.viewportSize();
+    const instance = by('.projectHeader [data-change=switch-instance]');
+    assert.equal(await instance.getAttribute('aria-label'), 'Инстанс');
+    for (const width of [2560, 1440, 375, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      const positions = await by('.project-toolbar').evaluate((toolbar) => {
+        const rect = (selector) => toolbar.querySelector(selector).getBoundingClientRect();
+        const rows = ['.projectTitle', 'select', '.service-link', '[data-id=projects]'].map(rect);
+        return {
+          centers: rows.map((r) => r.top + r.height / 2),
+          heights: rows.slice(1).map((r) => r.height),
+          fits: rows.every((r) => r.left >= 0 && r.right <= innerWidth && r.width > 0),
+          beforeLinks: rows[1].right < rows[2].left,
+          aboveLinks: rows[1].bottom < rows[2].top,
+        };
+      });
+      assert.ok(positions.fits);
+      if (width >= 1440) {
+        assert.ok(positions.beforeLinks);
+        assert.ok(Math.max(...positions.centers) - Math.min(...positions.centers) < 1);
+        assert.ok(Math.max(...positions.heights) - Math.min(...positions.heights) < 1);
+      } else {
+        assert.ok(positions.aboveLinks);
+        assert.ok(Math.abs(positions.centers[2] - positions.centers[3]) < 1);
+      }
+    }
+    await page.setViewportSize(originalSize);
+    console.log('ok  instance selection stays with its project and aligns with service actions');
     await act('instance-domains', 'site:prod').click();
     assert.equal(await field('host').inputValue(), 'app.example.test');
     assert.equal(await field('alias').inputValue(), 'keep.example.test');

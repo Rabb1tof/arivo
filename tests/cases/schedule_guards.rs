@@ -26,6 +26,7 @@ async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixLi
         placements: Default::default(),
         notify: Default::default(),
         connections: Arc::new(Semaphore::new(1)),
+        assets: Default::default(),
         streams: Arc::new(Semaphore::new(1)),
         transition: tokio::sync::watch::channel(None).0,
         control: Default::default(),
@@ -1140,6 +1141,10 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
             &Notifications::default(),
             "local",
             Release::Catalog(revision, &format!("Label {revision}"), 1),
+            ReleaseDetails::Catalog {
+                server: "box".into(),
+                changes: vec!["n8n".into()],
+            },
         )
         .await
     };
@@ -1206,15 +1211,15 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
             [
                 (
                     "mail".into(),
-                    "Template catalog Label 2 available · 1 change".into()
+                    "Template catalog Label 2 available · 1 change\nbox · Catalog revision 2\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
                 ),
                 (
                     "mail".into(),
-                    "Template catalog Label 3 available · 1 change".into()
+                    "Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
                 ),
                 (
                     "webhook".into(),
-                    "Template catalog Label 3 available · 1 change".into()
+                    "Template catalog Label 3 available · 1 change\nbox · Catalog revision 3\nIncludes changes to n8n\nSelect New catalog available under Projects → Templates.".into()
                 )
             ]
         );

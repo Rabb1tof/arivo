@@ -6,6 +6,15 @@
 
 <a id="история-версий-arivo"></a>
 
+## v0.20.0-rc.2
+
+- Arivo now reads recent SSH events without scanning historical service names on every poll. This reduces recurring CPU spikes on servers with large journals.
+- The panel queues simultaneous requests for interface files and lets you retry stalled pages without pressing F5. Reconnecting does not repeat changes.
+- Overview groups server tools, keys and updates under Quick actions. The project header keeps the instance selector beside the project and aligns the service buttons.
+- Change your display language in the sidebar. The sign-in and setup pages use a compact selector. Each notification destination keeps its own language.
+- Update alerts show the target and versions when known, explain what changed and point to the review screen. Official Arivo releases can include verified highlights and a link. Messages already queued keep their original wording.
+- Prerelease for testing. Back up the configuration, panel database and app data. Update the panel first, then the agents and executors. The SSH improvement takes effect on each updated server. The rollback restrictions for 0.20.0-rc.1 still apply.
+
 ## v0.20.0-rc.1
 
 - Prerelease for testing. Back up the panel configuration, database and app data. Update the panel first, then agents and executors. Manual rollback to a version that cannot read saved template image tags is blocked while a current or previous app release uses one.

@@ -77,6 +77,12 @@ async function run(browser) {
       }
     }
     await by('[name=code]').waitFor();
+    const entryLanguage = async (tag) => {
+      const select = by('[data-language-picker=login] select');
+      await select.selectOption(tag);
+      await by('html[lang=' + tag + '] [data-language-picker=login] select:enabled').waitFor();
+      assert.equal(await select.inputValue(), tag);
+    };
     const chooseLanguage = async (tag) => {
       const option = by(
         '[data-language-picker]:visible [data-action=choose-language][data-id="' + tag + '"]',
@@ -89,7 +95,7 @@ async function run(browser) {
     assert.equal(await by('html').getAttribute('lang'), 'en');
     await by('h1').filter({ hasText: 'Create owner account' }).waitFor();
     await shot('activation-en');
-    await chooseLanguage('ru');
+    await entryLanguage('ru');
     await shot('activation');
     await by('[data-form=begin] [name=name]').fill('owner');
     await by('[name=code]').fill('expired-fixture');
@@ -101,18 +107,18 @@ async function run(browser) {
     assert.equal(await by('[data-form=begin] [name=name]').inputValue(), 'owner');
     const invalid = by('[data-form=begin] [role=alert]');
     assert.match(await invalid.innerText(), /Код неверен/);
-    await chooseLanguage('de');
+    await entryLanguage('de');
     assert.match(await invalid.innerText(), /ungültig.*sudo arivo setup-code/);
-    await chooseLanguage('en');
+    await entryLanguage('en');
     assert.match(await invalid.innerText(), /invalid.*sudo arivo setup-code/);
     assert.equal(await by('[data-form=begin] [name=code]').inputValue(), 'expired-fixture');
     checkingInvalidCode = false;
     console.log('ok  browser_replaced_setup_code_explains_how_to_get_a_new_code');
     await by('[name=code]').fill(data.code);
-    await chooseLanguage('de');
+    await entryLanguage('de');
     assert((await by('[name=code]').inputValue()) === data.code);
     await by('h1').filter({ hasText: 'Inhaberkonto' }).waitFor();
-    await chooseLanguage('ru');
+    await entryLanguage('ru');
     await by('[data-form=begin] button[type=submit]').click();
     await by('[data-action=enroll-mode][data-id=totp]').waitFor();
     await shot('sign-in-methods');
@@ -128,7 +134,7 @@ async function run(browser) {
     const otpStep = Math.floor(Date.now() / 30000);
     // Temporary setup language never overwrites the account default.
     assert.equal(await by('html').getAttribute('lang'), 'en');
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     await chooseLanguage('de');
     await shot('profile-language-de');
     await chooseLanguage('ru');
@@ -436,7 +442,7 @@ async function run(browser) {
       })
       .first();
     await loginEvent.waitFor();
-    await by('#side [data-action=account]').click();
+    await by('#side [data-action=account-language]').click();
     for (const [tag, caption, method] of [
       ['de', 'Eigentümer angemeldet', 'Passwort und 2FA'],
       ['en', 'Owner signed in', 'Password and 2FA'],
@@ -466,8 +472,7 @@ async function run(browser) {
       if (request.url().endsWith('/panel/invite')) invitations.push(request.method());
     };
     page.on('request', watchInvite);
-    await by('dialog [data-action=dialog-language]').click();
-    await chooseLanguage('de');
+    await require('./dialog_language.cjs')(page, 'de');
     assert.equal(await by('[data-form=invite] [name=address]').inputValue(), data.agent);
     assert.equal(await by('[data-form=invite] [name=name]').inputValue(), 'extra-node');
     assert.ok(await by('[data-form=invite] [name=local]').isChecked());
@@ -475,8 +480,7 @@ async function run(browser) {
     assert.ok(await by('[data-form=invite] [name=updates]').isChecked());
     assert.equal(invitations.length, 0);
     await by('[data-form=invite]').filter({ hasText: 'Serververwaltung erlauben' }).waitFor();
-    await chooseLanguage('ru');
-    await by('dialog [data-action=dialog-language]').click();
+    await require('./dialog_language.cjs')(page, 'ru');
     await by('dialog [name=control]').uncheck();
     await by('dialog button[type=submit]').click();
     await by('#invitation').waitFor();
@@ -490,9 +494,8 @@ async function run(browser) {
     assert.match(await by('dialog').innerText(), /Установите агент/);
     const originalInvite = await by('#invitation').inputValue();
     const originalCommand = await by('#agent-install-command').textContent();
-    await by('dialog [data-action=dialog-language]').click();
     for (const language of ['en', 'de', 'ru']) {
-      await chooseLanguage(language);
+      await require('./dialog_language.cjs')(page, language);
       assert.ok((await by('#invitation').inputValue()) === originalInvite);
       assert.ok((await by('#agent-install-command').textContent()) === originalCommand);
       assert.ok((await by('dialog').innerText()).includes('TCP ' + data.agent.split(':').at(-1)));
@@ -650,12 +653,13 @@ async function run(browser) {
     const allVersions = await versions.evaluateAll((rows) =>
       rows.map((el) => el.dataset.releaseVersion),
     );
-    assert.ok(allVersions.length >= 35);
-    assert.equal(allVersions[0], '0.20.0-rc.1');
+    assert.ok(allVersions.length >= 36);
+    assert.equal(allVersions[0], '0.20.0-rc.2');
     assert.equal(allVersions.at(-1), '0.1.0');
     await by('.release-history details>summary').click();
     const logs = by('.release-history .release-changes');
-    const latest = by('.release-history [data-release-version="0.20.0-rc.1"]');
+    const latest = by('.release-history [data-release-version="0.20.0-rc.2"]');
+    const rc1 = by('.release-history [data-release-version="0.20.0-rc.1"]');
     const previous = by('.release-history [data-release-version="0.19.0-rc.1"]');
     const prior = by('.release-history [data-release-version="0.18.1-rc.2"]');
     const first = by('.release-history [data-release-version="0.1.0"]');
@@ -681,7 +685,7 @@ async function run(browser) {
         'Первая версия панели для Linux',
       ],
     ]) {
-      await by('#side [data-action=account]').click();
+      await by('#side [data-action=account-language]').click();
       await chooseLanguage(tag);
       await page.keyboard.press('Escape');
       await by('dialog[open]').waitFor({ state: 'hidden' });
@@ -691,6 +695,8 @@ async function run(browser) {
         true,
       );
       assert.ok((await latest.innerText()).includes(current));
+      assert.match(await latest.innerText(), /SSH[\s\S]*F5/);
+      assert.ok((await rc1.innerText()).includes(current));
       assert.ok((await previous.innerText()).includes(current));
       assert.ok((await prior.innerText()).includes(start));
       assert.ok((await first.innerText()).includes(finish));
@@ -890,13 +896,14 @@ async function run(browser) {
     assert.equal(await by('html').getAttribute('lang'), 'en');
     await saveCoverage(true);
     await page.reload();
-    await chooseLanguage('de');
+    await entryLanguage('de');
     await by('[data-form=login] [name=name]').fill('owner');
     await by('[data-form=login] [name=password]').fill(password);
     await by('[data-form=login] [name=otp]').fill(totp(secret, 1));
     await by('[data-form=login] button[type=submit]').click();
     await by('#scene.selectedArt').waitFor();
-    assert.equal(await by('.hero + .overview-actions + section .metric').count(), 4);
+    await by('#head .quick-actions summary').waitFor();
+    assert.equal(await by('.overview-toolbar + .hero + section .metric').count(), 4);
     assert.equal(await by('html').getAttribute('lang'), 'ru');
     await saveCoverage(true);
     await page.reload();
@@ -940,7 +947,7 @@ async function run(browser) {
       const recovery = JSON.parse(line);
       await saveCoverage(true);
       await page.reload();
-      await chooseLanguage('ru');
+      await entryLanguage('ru');
       await by('[data-action=recover]').click();
       await by('[name=code]').fill(recovery.code);
       await by('[data-form=begin] button[type=submit]').click();
@@ -965,7 +972,7 @@ async function run(browser) {
       await by('[data-action=account]').click();
       await by('dialog [data-action=sign-out]').first().click();
       await by('html[lang=en] [data-action=passkey-login]').waitFor();
-      await chooseLanguage('ru');
+      await entryLanguage('ru');
       await cancelPrompt('get', '[data-action=passkey-login]');
       await by('[data-action=passkey-login]').click();
       await by('.hero').waitFor();
@@ -990,7 +997,7 @@ async function run(browser) {
       const keyIds = () => removals.evaluateAll((items) => items.map((item) => item.dataset.id));
       const ids = await keyIds();
       assert.equal(ids.length, 2);
-      await by('[data-action=account]').click();
+      await by('#side [data-action=account-language]').click();
       for (const [tag, label] of [
         ['de', 'Passkey 1'],
         ['en', 'Passkey 1'],
@@ -1054,7 +1061,7 @@ async function run(browser) {
       const code = JSON.parse(await next).code;
       await saveCoverage(true);
       await page.reload();
-      await chooseLanguage('ru');
+      await entryLanguage('ru');
       await by('[data-action=recover]').click();
       await by('[name=code]').fill(code);
       await by('[data-form=begin] button[type=submit]').click();

@@ -381,10 +381,8 @@ module.exports = async function automationRegression(browser) {
       .waitFor();
     const seen = previews.length;
     const original = await by('dialog form').evaluate((f) => Array.from(new FormData(f)));
-    await act('dialog-language').click();
     for (const tag of ['en', 'de', 'ru']) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await chooseInDialog(page, tag);
       const unchanged = await by('dialog [data-next] span')
         .first()
         .evaluate(
@@ -481,10 +479,8 @@ module.exports = async function automationRegression(browser) {
     await field('dry_run').uncheck();
     assert(await by('dialog [type=submit]').isDisabled());
     await mobile();
-    await act('dialog-language').click();
     for (const tag of ['en', 'de', 'ru']) {
-      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
-      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await chooseInDialog(page, tag);
       assert.equal(await field('signal').inputValue(), 'service');
       assert.equal(await field('action').inputValue(), 'restart');
       assert.equal(await field('dry_run').isChecked(), false);
@@ -500,7 +496,6 @@ module.exports = async function automationRegression(browser) {
         0,
       );
     }
-    await act('dialog-language').click();
     await field('action').selectOption('notify');
     assert(await by('dialog [type=submit]').isEnabled());
     await close();

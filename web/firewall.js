@@ -1,5 +1,5 @@
 import { phrase, MessageError, errorText, setText, setLabel } from './language.js';
-import { html, on, paint, toast, button, dialogLanguageButton } from './components.js';
+import { html, on, paint, toast, button } from './components.js';
 import { mutate, signedIn, state } from './client.js';
 import { nodeName } from './targets.js';
 
@@ -30,11 +30,7 @@ function ask(plan, target, node) {
   paint(
     d,
     html`<div class="col">
-      <div class="spread wrap">
-        <h2>${toOpen ? phrase('ufw.question') : phrase('ufw.review')}</h2>
-        ${dialogLanguageButton()}
-      </div>
-      <div data-dialog-languages hidden></div>
+      <h2>${toOpen ? phrase('ufw.question') : phrase('ufw.review')}</h2>
       <div class="break">
         <b>${name}</b> · <code>${plan.ip}</code
         ><small>${target === '@panel' ? phrase('address.domains') : target}</small>

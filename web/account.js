@@ -33,9 +33,9 @@ const titles = {
 const methods = new WeakMap();
 const action = (intent, title, opts = {}) => button('manage-login', title, { id: intent, ...opts });
 
-export async function accountSettings() {
+export async function accountSettings(signal) {
   if (state.member) return memberSettings();
-  const info = await auth('account');
+  const info = await auth('account', {}, signal);
   const canUseKey = info.passkey && !!window.PublicKeyCredential;
   const password = info.password
     ? phrase('account.change_password')

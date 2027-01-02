@@ -869,7 +869,20 @@ fn prereleases_require_matching_architecture_published_assets_and_semver() -> Re
     let mut r = json!({"checked_track":"prerelease","current":"1.0.0","available":"1.1.0-rc.1","checked":123,"notes":{"text":"preview"}});
     annotate(&mut r, Track::Prerelease);
     assert!(r["available_prerelease"] == true && r["prerelease"] == false);
+    r["official"] = json!(true);
+    assert!(release_page(&r).is_none());
+    r["checked_official"] = json!(true);
+    assert_eq!(
+        release_page(&r).as_deref(),
+        Some("https://github.com/Rabb1tof/arivo/releases/tag/v1.1.0-rc.1")
+    );
+    for invalid in ["1.0.0/../x", "https://example.invalid", "1.1.0+local"] {
+        let mut candidate = r.clone();
+        candidate["available"] = json!(invalid);
+        assert!(release_page(&candidate).is_none());
+    }
     annotate(&mut r, Track::Stable);
+    assert!(release_page(&r).is_none());
     assert!(r["available"].is_null() && r["notes"].is_null() && r["checked"].is_null());
     Ok(())
 }

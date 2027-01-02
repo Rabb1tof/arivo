@@ -57,6 +57,10 @@ Each channel has its own queue. A slow webhook leaves other channels unaffected.
 
 After restart, the panel resumes reading error and deployment history from the last processed event for each recipient and server, as long as that server retains the events. New subscriptions start from the current end of the journal. For remote servers, the panel identifies that point on the first successful read after subscription.
 
+An Arivo update message names the server when known and shows the installed and available panel versions, or says that an update is available for agents. A verified official check can include the release link and up to two items from the signed notes for that exact version in the destination language. Review the selected nodes in **Overview → Quick actions → Update Arivo**. The check installs nothing.
+
+Software checks and update rules show up to eight offers, with important packages first. For an instance, distinguish a new tag from a changed image under the same tag. Open **Maintenance → Updates** for the full list. A catalog notice includes the revision and up to eight changed template IDs. Select **New catalog available** under **Projects → Templates** to review them.
+
 If the queue fills, the next check adds a notification for a still-available version only for missed recipients. If a scheduled check and overall update search find the same panel version or template catalog revision, each recipient sees one message. Agent and agent catalog notifications are tracked by server.
 
 If an instance image check fails, the panel waits for a successful check before retrying delivery. A replacement recipient never receives the previous recipient’s messages.
@@ -88,7 +92,7 @@ Open the infrastructure map or Linux users from **Servers**. On the instance car
 
 ### Panel updates and keys
 
-The owner can open these sections from the **Overview** header. **Update Arivo** focuses **Panel and agents**. **Linux user SSH key** opens the user selection for server sign-in. **Git repository key** opens a single-repository form. **API and MCP keys** automate the panel. Navigation alone creates no key and installs no update. Before configuring, verify the selected server name and permissions.
+Open **Overview → Quick actions**. The menu groups server tools, keys and updates. Select the view next to the Overview tabs. On a project page, choose the instance beside the project name and check the branch before opening the service. **Update Arivo** focuses **Panel and agents**. **Linux user SSH key** opens the user selection for server sign-in. **Git repository key** opens a single-repository form. **API and MCP keys** automate the panel. Navigation alone creates no key and installs no update. Before configuring, verify the selected server name and permissions.
 
 <a id="что-вернётся-в-работу"></a>
 
@@ -143,7 +147,7 @@ After confirmation, **Unlink without stopping** removes the link and its draft. 
 
 ## Update and recovery
 
-**About → Updates · Panel and agents** shows the installed version, channel and [change history](../CHANGELOG.md). A stable installation defaults to stable versions. A prerelease installed through a release link stays pinned to that version. Choose **Prereleases** to follow newer previews. The panel checks available versions. Neither a channel change nor a daily check starts installation.
+**About → Update Arivo · panel and agents** shows the installed version, channel and [change history](../CHANGELOG.md). A stable installation defaults to stable versions. A prerelease installed through a release link stays pinned to that version. Choose **Prereleases** to follow newer previews. The panel checks available versions. Neither a channel change nor a daily check starts installation.
 
 Select nodes and confirm an exact version. Prereleases are marked and may be unstable. Arivo updates the panel first, then agents one at a time. Before switching it verifies package source, signature, platform and version again. History has a separate signature. Missing descriptions leave binary verification available. If a new version fails to start, Arivo restores the previous build and stops the queue.
 

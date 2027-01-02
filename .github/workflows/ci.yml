@@ -789,7 +789,7 @@ jobs:
             echo '### Upgrade'
             echo "When changing both version and installation mode, update in the existing mode first and verify sign-in. Then switch modes. Check permissions with \`sudo arivo settings\` after the upgrade."
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              echo 'This is a prerelease. The installer is pinned to this tag. After installation, select the channel under Maintenance → Updates → Panel and agents. The daily check does not install updates automatically.'
+              echo 'This is a prerelease. The installer is pinned to this tag. After installation, open Overview → Quick actions → Update Arivo to select the channel. The daily check does not install updates automatically.'
             else
               echo '```sh'
               echo 'sudo arivo update'

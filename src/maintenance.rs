@@ -26,6 +26,8 @@ mod availability;
 mod batches;
 #[path = "jobs.rs"]
 mod jobs;
+#[cfg(test)]
+pub(super) use jobs::guards::fixture as web_fixture;
 #[path = "offers.rs"]
 mod offers;
 #[cfg(test)]
@@ -406,6 +408,144 @@ enum Release<'a> {
     Catalog(u64, &'a str, usize),
 }
 
+// Keep the journal heading short. External recipients also need the target
+// and a way to review the change without a link to a private panel address.
+enum ReleaseDetails {
+    Arivo {
+        server: String,
+        panel_version: Option<String>,
+        page: Option<String>,
+        highlights: BTreeMap<String, Vec<String>>,
+    },
+    Catalog {
+        server: String,
+        changes: Vec<String>,
+    },
+}
+
+impl ReleaseDetails {
+    fn render(&self, language: crate::language::Language, title: &Text, period: &Value) -> String {
+        let label = |key| language.format(key, &json!({}));
+        let mut lines = Vec::new();
+        match self {
+            Self::Arivo {
+                server,
+                panel_version,
+                page,
+                highlights,
+            } => {
+                let version = period.as_str().unwrap_or_default();
+                let heading = if crate::update::preview(version) {
+                    "delivery.preview_available"
+                } else {
+                    "delivery.release_available"
+                };
+                lines.push(language.format(heading, &json!({"version":version})));
+                let panel = if server.is_empty() {
+                    label("delivery.local_panel")
+                } else {
+                    language.format("delivery.named_panel", &json!({"server":server}))
+                };
+                lines.push(if let Some(current) = panel_version {
+                    language.format(
+                        "delivery.panel_version",
+                        &json!({"panel":panel,"current":current,"version":version}),
+                    )
+                } else {
+                    language.format("delivery.agent_update", &json!({"panel":panel}))
+                });
+                // A recheck must still confirm the public channel. Never
+                // reuse a URL from a receipt, translation or server reply.
+                if let Some(changes) = highlights.get(language.tag()) {
+                    lines.push(String::new());
+                    lines.push(label("delivery.release_changes"));
+                    lines.extend(changes.iter().map(|change| format!("• {change}")));
+                }
+                lines.push(String::new());
+                lines.push(label("delivery.review_release"));
+                if let Some(link) = page {
+                    lines.push(link.to_owned());
+                }
+            }
+            Self::Catalog { server, changes } => {
+                lines.push(title.render(language));
+                let server = if server.is_empty() {
+                    label("delivery.local_panel")
+                } else {
+                    server.clone()
+                };
+                lines.push(language.format(
+                    "delivery.catalog_revision",
+                    &json!({"server":server,"revision":period.to_string()}),
+                ));
+                if !changes.is_empty() {
+                    lines.push(language.format(
+                        "delivery.catalog_changes",
+                        &json!({"templates":changes.join(", ")}),
+                    ));
+                }
+                lines.push(label("delivery.review_catalog"));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+// Only the checked executor response contains the signed notes for the
+// offered version. Never search the installed history or guess a language.
+fn highlights(notes: &Value, version: &str) -> BTreeMap<String, Vec<String>> {
+    let mut result = BTreeMap::new();
+    if notes["version"] != version {
+        return result;
+    }
+    for tag in crate::language::available("notes") {
+        let entry = if notes["language"] == tag {
+            notes
+        } else {
+            &notes["translations"][tag]
+        };
+        if entry["language"] != tag || entry["version"] != version {
+            continue;
+        }
+        let Some(changes) = entry["changes"]
+            .as_array()
+            .filter(|v| (1..=24).contains(&v.len()))
+        else {
+            continue;
+        };
+        let lines = changes
+            .iter()
+            .take(2)
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.chars().count() <= 360 && !s.chars().any(|c| {
+                            c.is_control()
+                                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        })
+                    })
+                    .map(str::to_owned)
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(lines) = lines {
+            result.insert(tag.to_owned(), lines);
+        }
+    }
+    result
+}
+
+fn server_name<'a>(node: &'a Value, fallback: &'a str) -> &'a str {
+    [
+        field(node, "name"),
+        field(&node["snapshot"]["host"], "name"),
+    ]
+    .into_iter()
+    .find(|name| {
+        !name.trim().is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)
+    })
+    .unwrap_or(fallback)
+}
+
 #[derive(Serialize, Deserialize)]
 struct ObservedRelease {
     period: Value,
@@ -446,6 +586,8 @@ struct PendingRelease {
     event_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_changes: Option<Vec<String>>,
 }
 
 fn release_keys(node: &str, kind: &str) -> Option<(String, String)> {
@@ -468,9 +610,10 @@ async fn announce(
     notify: &crate::notify::Notifications,
     node: &str,
     release: Release<'_>,
+    details: ReleaseDetails,
 ) -> Result<()> {
     let message = match release {
-        Release::Panel(version, _, _) => crate::language::Text {
+        Release::Panel(version, ..) => crate::language::Text {
             key: if crate::update::preview(version) {
                 "updates.arivo_preview"
             } else {
@@ -619,11 +762,18 @@ async fn announce(
             // waits for a slot. Keep facts from the original detection, and
             // choose the subscriber's current language only at enqueue time.
             let mut message = message;
-            if kind == "catalog"
-                && let Some(args) = prior.and_then(|pending| pending.catalog_args)
+            let mut details = details;
+            if let (Some(pending), ReleaseDetails::Catalog { changes, .. }) = (prior, &mut details)
             {
-                message.args = args;
+                if let Some(args) = pending.catalog_args {
+                    message.args = args;
+                }
+                // Legacy receipts kept the count, not the original names.
+                *changes = pending.catalog_changes.unwrap_or_default();
             }
+            // Re-evaluate the release target and source until enqueue. Only
+            // agents may still need a version after the panel has updated.
+            let render = |language| details.render(language, &message, &period);
             let result = crate::notify::enqueue_period(
                 &tx,
                 routes.keys(),
@@ -631,7 +781,7 @@ async fn announce(
                 "updates",
                 &key,
                 &period,
-                crate::notify::Content::Event(&message, event_id),
+                crate::notify::Content::Localized(&render, event_id),
             )?;
             if result.full.is_empty() {
                 crate::store::put(&tx, &marker, &period)?;
@@ -646,6 +796,10 @@ async fn announce(
                         recipients: routes,
                         event_id,
                         catalog_args: (kind == "catalog").then_some(message.args),
+                        catalog_changes: match details {
+                            ReleaseDetails::Catalog { changes, .. } => Some(changes),
+                            ReleaseDetails::Arivo { .. } => None,
+                        },
                     },
                 )?;
             }
@@ -667,16 +821,47 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
     else {
         return Ok(());
     };
-    if ver.is_empty()
-        || status["release"]["configured"] != true
-        || !status["nodes"].as_array().is_some_and(|nodes| {
-            nodes
-                .iter()
-                .any(|n| (!local_only || n["local"] == true) && n["update_available"] == true)
-        })
-    {
+    let nodes = status["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    if semver::Version::parse(ver).is_err() || status["release"]["configured"] != true {
         return Ok(());
     }
+    let local = nodes
+        .iter()
+        .find(|n| n["local"] == true)
+        .unwrap_or(&Value::Null);
+    let panel_version = if local["update_available"] == true {
+        Some(
+            local["version"]
+                .as_str()
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_owned(),
+        )
+    } else if !local_only
+        && nodes.iter().any(|n| {
+            // A newer version alone does not make the agent selectable in Updates.
+            n["local"] == false
+                && n["online"] == true
+                && n["control"] == true
+                && n["updates"] == true
+                && n["update_available"] == true
+                && n["track_unsupported"] != true
+        })
+    {
+        // The local subscription does not grant access to remote names or versions.
+        None
+    } else {
+        return Ok(());
+    };
+    let page = crate::update::release_page(&status["release"]);
+    let details = ReleaseDetails::Arivo {
+        server: server_name(local, "").to_owned(),
+        panel_version,
+        highlights: page
+            .as_ref()
+            .map(|_| highlights(&status["release"]["notes"], ver))
+            .unwrap_or_default(),
+        page,
+    };
     announce(
         &s.node.db,
         &s.notify,
@@ -686,6 +871,7 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
             checked,
             crate::update::Track::parse(&status["release"])?,
         ),
+        details,
     )
     .await
 }
@@ -695,11 +881,24 @@ async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> 
         .as_u64()
         .ok_or(crate::language::Msg("server.automation.catalog_number"))?;
     let label = text(entry, "label")?;
+    let changes = changes.as_array().map_or(&[][..], Vec::as_slice);
+    let server = target(s, id).await?;
+    let templates = changes
+        .iter()
+        .take(8)
+        .filter_map(Value::as_str)
+        .filter(|name| *name == "3x-ui" || crate::deploy::slug(name))
+        .map(str::to_owned)
+        .collect();
     announce(
         &s.node.db,
         &s.notify,
         id,
-        Release::Catalog(revision, label, changes.as_array().map_or(0, Vec::len)),
+        Release::Catalog(revision, label, changes.len()),
+        ReleaseDetails::Catalog {
+            server: server_name(&server, if id == "local" { "" } else { id }).to_owned(),
+            changes: templates,
+        },
     )
     .await
 }
@@ -1109,43 +1308,74 @@ fn update_summary(
     selected: &BTreeSet<String>,
     available: &BTreeMap<String, (Text, bool)>,
 ) -> Option<Text> {
-    let mut count = 0usize;
-    let mut important = false;
-    let mut lines = Vec::new();
-    let mut budget = 3400usize;
+    let mut summary = UpdateSummary::default();
     for (line, urgent) in selected.iter().filter_map(|id| available.get(id)) {
-        count += 1;
-        important |= urgent;
-        if lines.len() < 8
-            && let Some(left) = budget.checked_sub(line.english().len())
-        {
-            budget = left;
-            lines.push(line);
+        summary.add(*urgent, || line.clone());
+    }
+    summary.message(name)
+}
+
+// Keep a bounded preview for both scans and notification rules. An important
+// package discovered late must not be hidden behind the first ordinary rows.
+#[derive(Default)]
+struct UpdateSummary {
+    count: usize,
+    important: bool,
+    priority: Vec<Text>,
+    ordinary: Vec<Text>,
+}
+
+impl UpdateSummary {
+    fn add(&mut self, important: bool, line: impl FnOnce() -> Text) {
+        self.count += 1;
+        self.important |= important;
+        let rows = if important {
+            &mut self.priority
+        } else {
+            &mut self.ordinary
+        };
+        if rows.len() < 8 {
+            rows.push(line());
         }
     }
-    if count == 0 {
-        return None;
+
+    fn message(self, name: &str) -> Option<Text> {
+        if self.count == 0 {
+            return None;
+        }
+        // Avoid cutting an image tag, warning, or update target in the middle.
+        let mut budget = 3400usize;
+        let lines = self
+            .priority
+            .iter()
+            .chain(&self.ordinary)
+            .filter(|line| {
+                if let Some(left) = budget.checked_sub(line.english().len()) {
+                    budget = left;
+                    true
+                } else {
+                    false
+                }
+            })
+            .take(8)
+            .collect::<Vec<_>>();
+        let mut args = json!({"server":name,"count":self.count});
+        if !lines.is_empty() {
+            args["details"] = json!(offer_lines(&lines));
+            if lines.len() < self.count {
+                args["shown"] = json!(lines.len());
+            }
+        }
+        let key = match (lines.len(), self.important) {
+            (0, false) => "server.versions.compact",
+            (0, true) => "server.versions.compact_important",
+            (shown, false) if shown == self.count => "server.versions.all",
+            (shown, true) if shown == self.count => "server.versions.all_important",
+            (_, false) => "server.versions.report",
+            (_, true) => "server.versions.report_important",
+        };
+        Some(Text { key, args })
     }
-    // Avoid cutting an image tag, warning, or update target in the middle.
-    // The full set and the reason to review it remain visible in the panel.
-    if lines.is_empty() {
-        return Some(Text {
-            key: if important {
-                "server.versions.compact_important"
-            } else {
-                "server.versions.compact"
-            },
-            args: json!({"server":name,"count":count}),
-        });
-    }
-    Some(Text {
-        key: if important {
-            "server.versions.report_important"
-        } else {
-            "server.versions.report"
-        },
-        args: json!({"server":name,"count":count,"shown":lines.len(),"details":offer_lines(&lines)}),
-    })
 }
 
 async fn notifications(
@@ -1207,6 +1437,7 @@ async fn notifications(
     }
     let mut fresh = BTreeSet::new();
     let mut available = BTreeMap::new();
+    let images = offers::linked_images(inv);
     for row in &inv.rows {
         if release_keys(&inv.node, &row.kind).is_some() {
             continue;
@@ -1267,7 +1498,10 @@ async fn notifications(
                 next.insert(offer.id, offer.version.to_owned());
                 continue;
             }
-            available.insert(offer.id.clone(), (offer.summary(row), row.important));
+            available.insert(
+                offer.id.clone(),
+                (offer.summary(row, &images), row.important),
+            );
             next.insert(offer.id, offer.version.to_owned());
         }
     }
@@ -1443,10 +1677,7 @@ async fn scan_reserved(
                 catalog_status.as_ref().unwrap_or(&Value::Null),
             )
             .await?;
-            let name = node["name"]
-                .as_str()
-                .or_else(|| node["snapshot"]["host"]["name"].as_str())
-                .unwrap_or(id);
+            let name = server_name(node, id);
             notifications(db, &s.notify, &inv, name).await?;
         }
     } else {
@@ -1827,7 +2058,7 @@ mod tests {
             .remove("image_offer_current");
         let legacy: Component = serde_json::from_value(legacy)?;
         let direct = offers::select(&legacy, &json!({"offer":"direct","version":sha("c")}))?;
-        let message = direct.summary(&legacy).english();
+        let message = direct.summary(&legacy, &BTreeMap::new()).english();
         assert!(message.contains("automation:prod · runner") && message.contains("2.1.0 → "));
         assert!(!message.contains(&sha("d")));
         let prefs = BTreeMap::new();
@@ -1944,6 +2175,19 @@ mod tests {
         let events = db.events(Some("update".into()), 12).await?;
         assert_eq!(events.len(), 1);
         let text = Text::from_server(&events[0]["presentation"]).unwrap();
+        let sent = db
+            .run(|db| {
+                Ok(db.query_row(
+                    "SELECT message FROM deliveries WHERE channel='mail'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(sent, text.english());
+        assert!(sent.contains("work:prod · runner · Image changed under tag 2.1.0"));
+        assert!(sent.contains("work:copy · app · Image changed under tag 2.1.0"));
+        assert!(!sent.contains("n8nio/"));
         for language in ["en", "de", "ru"] {
             let message = text.render(crate::language::resolve("panel", language));
             for (name, from) in [("work:prod · runner", "b"), ("work:copy · app", "d")] {
@@ -1955,7 +2199,14 @@ mod tests {
                     "{message}"
                 );
             }
-            assert_eq!(message.matches("2.1.0 → 2.1.1").count(), 2);
+            assert_eq!(message.matches("2.1.0 → 2.1.1").count(), 3);
+            assert!(
+                message
+                    .lines()
+                    .any(|line| line.starts_with("worker · work:copy · app · ")
+                        && line.ends_with("2.1.0 → 2.1.1")),
+                "{message}"
+            );
         }
         for missing in ["runner", "app"] {
             let partial = scan(missing, true)?;
@@ -1991,6 +2242,103 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn linked_service_scan_and_rule_compare_the_same_companion_and_tags() -> Result<()> {
+        let sha = |n: &str| format!("sha256:{}", n.repeat(64));
+        for legacy in [false, true] {
+            let mut image = Component::new("image", "app", &sha("a"), "private.example/app:2.1.0");
+            image.project = "work:prod".into();
+            image.template_image_tags = true;
+            image.image_offer_service = "runner".into();
+            if !legacy {
+                image.image_offer_current = sha("b");
+            }
+            image.candidate(&sha("c"));
+            image.next_tag = "2.1.1".into();
+            image.major = "3.0.0".into();
+            let mut service = Component::new("service", "worker", "", "systemd");
+            service.link = image.key();
+            let mut inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![image, service],
+                ..Default::default()
+            };
+            apply_links(&mut inv);
+            let inv: Inventory = serde_json::from_value(json!(inv))?;
+            let db = Store::open(std::path::Path::new(":memory:"))?;
+            notifications(&db, &Default::default(), &inv, "demo").await?;
+            let events = db.events(Some("update".into()), 10).await?;
+            let scan = Text::from_server(&events[0]["presentation"]).unwrap();
+            let mut summary = UpdateSummary::default();
+            assert_eq!(
+                offers::rule_offers(&inv, &BTreeMap::new(), &mut summary).len(),
+                6
+            );
+            let rule = summary.message("demo").unwrap();
+            let from = if legacy { "2.1.0".to_owned() } else { sha("b") };
+            let mut outdated = inv.rows[1].clone();
+            outdated.available = sha("e");
+            let old = offers::select(&outdated, &json!({"offer":"direct","version":sha("e")}))?
+                .summary(&outdated, &offers::linked_images(&inv));
+            for (tag, changed, contents, compatible, unknown) in [
+                (
+                    "en",
+                    "Image changed under tag",
+                    "Tag contents",
+                    "Compatible tag",
+                    "Unknown",
+                ),
+                (
+                    "ru",
+                    "Изменился образ под тегом",
+                    "Содержимое тега",
+                    "Совместимый тег",
+                    "Неизвестно",
+                ),
+                (
+                    "de",
+                    "Geändertes Image mit Tag",
+                    "Tag-Inhalt",
+                    "Kompatibler Tag",
+                    "Unbekannt",
+                ),
+            ] {
+                let expected = if legacy {
+                    contents.into()
+                } else {
+                    format!("{changed} 2.1.0")
+                };
+                let language = crate::language::resolve("panel", tag);
+                let stale = old.render(language);
+                assert!(
+                    stale.ends_with(&format!("{unknown} → {}", sha("e"))),
+                    "{stale}"
+                );
+                assert!(!stale.contains("runner") && !stale.contains("work:prod"));
+                for text in [&scan, &rule] {
+                    let body = text.render(language);
+                    assert!(
+                        body.contains(&format!(
+                            "worker · work:prod · runner · {expected} · {from} → {}",
+                            sha("c")
+                        )),
+                        "{body}"
+                    );
+                    assert!(
+                        body.contains(&format!(
+                            "worker · work:prod · app · {compatible} · 2.1.0 → 2.1.1"
+                        )),
+                        "{body}"
+                    );
+                    assert_eq!(body.matches("2.1.0 → 3.0.0").count(), 2);
+                    assert!(!body.contains(&sha("a")) && !body.contains("private.example"));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

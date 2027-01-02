@@ -340,6 +340,7 @@ mod tests {
             placements: Default::default(),
             notify: Default::default(),
             connections: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            assets: Default::default(),
             streams: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             transition: tokio::sync::watch::channel(None).0,
             control: Default::default(),

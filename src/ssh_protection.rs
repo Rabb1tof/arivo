@@ -76,7 +76,9 @@ fn closed_peer(message: &str) -> Option<(IpAddr, u16)> {
 
 fn event(line: &[u8], names: bool, pending: &mut BTreeMap<Connection, i64>) -> Option<Event> {
     let raw: Value = serde_json::from_slice(line).ok()?;
-    if !matches!(field(&raw, "_COMM"), "sshd" | "sshd-session" | "sshd-auth") {
+    if !broker::ssh_source(&raw)
+        || !matches!(field(&raw, "_COMM"), "sshd" | "sshd-session" | "sshd-auth")
+    {
         return None;
     }
     let message = field(&raw, "MESSAGE");
@@ -173,8 +175,10 @@ async fn journal(since: i64, names: bool) -> Result<(Vec<Event>, bool)> {
         crate::language::Msg("server.ssh.journal")
     );
     let from = journal_start(since, now());
-    let raw = output(
-        &mut broker::ssh_journal(1025, &format!("@{from}"), "MESSAGE,_COMM,_PID,_BOOT_ID"),
+    let raw = broker::ssh_journal(
+        1025,
+        &format!("@{from}"),
+        "MESSAGE,_COMM,_PID,_BOOT_ID",
         6,
         4 * 1024 * 1024,
     )
@@ -232,25 +236,33 @@ mod tests {
     use super::*;
 
     fn line(at: i64, pid: u32, message: impl AsRef<str>) -> String {
-        json!({"_COMM":"sshd-session","_PID":pid.to_string(),"_BOOT_ID":"1".repeat(32),
+        json!({"_COMM":"sshd-session","_SYSTEMD_UNIT":"ssh@fixture.service","_PID":pid.to_string(),"_BOOT_ID":"1".repeat(32),
             "MESSAGE":message.as_ref(),"__REALTIME_TIMESTAMP":(at*1_000_000).to_string()})
         .to_string()
     }
 
     #[test]
     fn newest_journal_rows_win_but_connection_decisions_run_in_order() {
-        let query = broker::ssh_journal(1025, "@1700000000", "MESSAGE,_COMM,_PID,_BOOT_ID");
+        let query = broker::ssh_query("@1700000000", "MESSAGE,_COMM,_PID,_BOOT_ID");
         let args = query.as_std().get_args().collect::<Vec<_>>();
         for flag in [
             "--reverse",
-            "--lines=1025",
             "--since",
             "@1700000000",
-            "--unit=ssh.service",
-            "--unit=sshd.service",
+            "--output-fields=MESSAGE,_COMM,_PID,_BOOT_ID,_SYSTEMD_UNIT",
+            "_SYSTEMD_UNIT=ssh.service",
+            "_SYSTEMD_UNIT=sshd.service",
+            "_SYSTEMD_SLICE=system-ssh.slice",
+            "_COMM=sshd",
+            "_COMM=sshd-session",
+            "_COMM=sshd-auth",
         ] {
             assert!(args.iter().any(|arg| *arg == flag));
         }
+        assert!(
+            args.iter()
+                .all(|arg| !arg.as_encoded_bytes().contains(&b'*'))
+        );
         for n in [2, 1024, 1025] {
             let raw = (1..=n)
                 .rev()
@@ -272,6 +284,42 @@ mod tests {
             assert_eq!(events.iter().filter(|e| e.accepted).count(), 2);
             assert!(events.windows(2).all(|p| p[0].at < p[1].at));
         }
+    }
+
+    #[test]
+    fn indexed_ssh_candidates_require_a_matching_system_unit_before_use() {
+        let mut row = json!({
+            "_COMM":"sshd-auth","__REALTIME_TIMESTAMP":"1234567890000",
+            "MESSAGE":"Accepted publickey for alice from 192.0.2.1 port 50011 ssh2"
+        });
+        for (unit, expected) in [
+            (Value::Null, false),
+            (json!("ssh.service"), true),
+            (json!("sshd.service"), true),
+            (json!(r"ssh@42-192.0.2.1:22\x2d0.service"), true),
+            (json!("ssh@.service"), false),
+            (json!("example-ssh@demo.service"), false),
+            (json!("unrelated.service"), false),
+            (json!("ssh@demo.service.scope"), false),
+            (json!(["ssh.service", "unrelated.service"]), false),
+        ] {
+            row["_SYSTEMD_UNIT"] = unit;
+            let raw = serde_json::to_vec(&row).unwrap();
+            assert_eq!(broker::security_event("ssh", &raw).is_some(), expected);
+            assert_eq!(observations(&raw, false).0.len(), usize::from(expected));
+        }
+        let unrelated = line(12, 21, "Invalid user test from 192.0.2.1 port 41111")
+            .replace("ssh@fixture.service", "unrelated.service");
+        let close = line(
+            13,
+            21,
+            "Connection closed by invalid user test 192.0.2.1 port 41111 [preauth]",
+        );
+        assert!(
+            observations(format!("{close}\n{unrelated}").as_bytes(), true)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -346,7 +394,7 @@ mod tests {
             ),
         ] {
             let raw = serde_json::to_vec(
-                &json!({"_COMM":"sshd","MESSAGE":line,"__REALTIME_TIMESTAMP":"1730012345000000"}),
+                &json!({"_COMM":"sshd","_SYSTEMD_UNIT":"sshd.service","MESSAGE":line,"__REALTIME_TIMESTAMP":"1730012345000000"}),
             )?;
             let item = event(&raw, false, &mut BTreeMap::new()).unwrap();
             let detailed = event(&raw, true, &mut BTreeMap::new()).unwrap();
@@ -374,7 +422,7 @@ mod tests {
         ] {
             assert!(
                 event(&serde_json::to_vec(
-                    &json!({"_COMM":comm,"MESSAGE":msg,"__REALTIME_TIMESTAMP":"1730012345000000"})
+                    &json!({"_COMM":comm,"_SYSTEMD_UNIT":"ssh.service","MESSAGE":msg,"__REALTIME_TIMESTAMP":"1730012345000000"})
                 )?,true, &mut BTreeMap::new())
                 .is_none()
             );

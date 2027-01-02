@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "arivo"
-version = "0.20.0-rc.1"
+version = "0.20.0-rc.2"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
