@@ -44,7 +44,7 @@ impl State {
         context.validate()?;
         let routes = routes::list(root)?;
         let grants = route_guard::load(root)?;
-        let dashboard = crate::dashboard::enabled(root)?;
+        let dashboard = !root.join("kept-apps").try_exists()? && crate::dashboard::enabled(root)?;
         let policy = local_policy::public();
         let network = local_policy::allowed(&policy, local_policy::Feature::Network);
         let external =
@@ -109,7 +109,7 @@ impl State {
         })
     }
 
-    async fn view(&self) -> Result<Value> {
+    async fn view(&self, dashboard_blocked: Option<Msg>) -> Result<Value> {
         use futures_util::{StreamExt, stream};
         // Check a few grants concurrently. A slow daemon or a dead target
         // does not prevent revocation from the editor.
@@ -183,20 +183,26 @@ impl State {
                 base["id"] = json!(editor.id);
                 base["owner"] = json!(owner);
                 base["enabled"] = json!(d.enabled);
+                let site = if d.kind == Kind::Dashboard
+                    && dashboard_blocked.is_none()
+                    && self.dashboard
+                    && self.context.node == "local"
+                    && self.context.domain == editor.panel
+                {
+                    crate::dashboard::Site::active(&self.routes, route)
+                } else {
+                    None
+                };
                 base["reachable"] = json!(
                     route.enabled
                         && self.running
                         && (editor.grant().is_none()
                             || grant.is_some_and(|g| g["reachable"] == true))
-                        && (d.kind != Kind::Dashboard
-                            || self.dashboard && self.context.domain == editor.panel)
+                        && (d.kind != Kind::Dashboard || site.is_some())
                 );
                 base["source"] = json!("custom");
                 base["destination"] = if d.kind == Kind::Dashboard {
-                    json!(format!(
-                        "https://{}/#traefik-dashboard/{}",
-                        editor.panel, editor.node
-                    ))
+                    json!(site.map(|s| s.destination()).unwrap_or_default())
                 } else if !d.redirect.is_empty() {
                     json!(d.redirect)
                 } else {
@@ -256,9 +262,13 @@ impl State {
                 "reachable":self.running,"address":"127.0.0.1","listen":port,"protocol":"tcp","tls":"none","destination":name,
                 "rule":{"kind":"http","host":"","path":"/","priority":0,"target":"","port":0,"landing":"","listen":port,"strip":false,"redirect":"","enabled":self.running}}));
         }
-        let result = json!({"revision":self.revision,"dashboard":self.dashboard,"running":self.running,
+        let mut result = json!({"revision":self.revision,"dashboard":self.dashboard,"running":self.running,
             "network_enabled":self.network,"external_enabled":self.external,"rules":rules,"apps":self.apps,
             "grants":grants,"listeners":listeners});
+        if let Some(reason) = dashboard_blocked {
+            result["dashboard_reason"] = json!(reason.english());
+            result["labels"]["dashboard_reason"] = json!(reason.presentation());
+        }
         ensure!(
             serde_json::to_vec(&result)?.len() < crate::broker::MAX_PACKET - 8192,
             Msg("server.ops.response_size")
@@ -375,12 +385,11 @@ impl Pending {
                         before.context.node == "local"
                             && (!spec.enabled
                                 || before.dashboard
-                                    && !before.context.domain.is_empty()
-                                    && before.routes.get(&before.context.domain).is_some_and(
-                                        |r| r.instance == "@panel"
-                                            && r.enabled
-                                            && r.redirect_to.is_none()
-                                    )),
+                                    && crate::dashboard::primary(
+                                        &before.routes,
+                                        &before.context.domain
+                                    )
+                                    .is_some()),
                         Msg("server.node_routes.alias")
                     );
                     panel = if spec.enabled {
@@ -600,7 +609,27 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
     let context: Context = serde_json::from_value(data["context"].clone()).map_err(|_| INVALID)?;
     let before = State::load(root, context)?;
     if op == "traefik-routes" {
-        return before.view().await;
+        let blocked = if before.context.node == "local"
+            && before.running
+            && before.dashboard
+            && before
+                .routes
+                .values()
+                .any(|route| crate::dashboard::Site::active(&before.routes, route).is_some())
+        {
+            match routes::refresh_marker(root) {
+                Ok(Some(_)) => Some(crate::dashboard::REFRESHING),
+                Ok(None)
+                    if matches!(traefik::dashboard_pending(root, &before.routes), Ok(false)) =>
+                {
+                    None
+                }
+                _ => Some(traefik::DASHBOARD_REFRESH),
+            }
+        } else {
+            None
+        };
+        return before.view(blocked).await;
     }
     ensure!(
         matches!(op, "traefik-plan" | "traefik-apply") && before.network,
@@ -672,6 +701,73 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
 mod tests {
     use super::*;
     use crate::node_routes::tests::example;
+
+    #[tokio::test]
+    async fn dashboard_view_requires_the_current_local_primary_and_canonical_rule_id() -> Result<()>
+    {
+        let panel = "panel.example.org";
+        let mut origin = example(Kind::Http, panel, "/", 8731, 0);
+        origin.instance = "@panel".into();
+        origin.target = "127.0.0.1:8731".into();
+        origin.editor = None;
+        let dashboard = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+        let id = dashboard.editor.as_ref().unwrap().id.clone();
+        let mut snapshot = State {
+            context: Context {
+                node: "local".into(),
+                domain: panel.into(),
+                owner: true,
+            },
+            routes: Table::from([
+                (panel.into(), origin),
+                (dashboard.instance.clone(), dashboard),
+            ]),
+            grants: Grants::new(),
+            apps: vec![],
+            dashboard: true,
+            network: true,
+            external: false,
+            running: true,
+            revision: String::new(),
+        };
+        let view = async |state: &State| -> Result<Value> {
+            Ok(state.view(None).await?["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+                .clone())
+        };
+        let active = view(&snapshot).await?;
+        let interrupted = snapshot.view(Some(traefik::DASHBOARD_REFRESH)).await?;
+        assert_eq!(
+            interrupted["labels"]["dashboard_reason"]["key"],
+            "server.dashboard.refresh"
+        );
+        assert!(
+            interrupted["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id
+                    && row["reachable"] == false
+                    && row["destination"] == "")
+        );
+        assert_eq!(
+            active["destination"],
+            format!("https://{panel}/#traefik-dashboard/local/{id}")
+        );
+        assert_eq!(active["reachable"], true);
+        snapshot.context.domain = "new.example.org".into();
+        assert_eq!(view(&snapshot).await?["destination"], "");
+        snapshot.context.domain = panel.into();
+        snapshot.routes.get_mut(panel).unwrap().external = true;
+        let external = view(&snapshot).await?;
+        assert_eq!(external["destination"], "");
+        assert_eq!(external["reachable"], false);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stopped_compose_paths_from_019_are_reserved_before_and_during_discovery() -> Result<()>

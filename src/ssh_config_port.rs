@@ -1,6 +1,7 @@
 //! OpenSSH accepts multiple Port directives. Edit exactly one original
 //! numeric value, or use the managed prefix when the default is implicit.
-//! Never change ListenAddress, an administrator's socket unit, or a firewall.
+//! A single dual-stack socket override can follow the same port. Never
+//! change listen addresses, socket options, the base unit or a firewall.
 use super::*;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
@@ -9,24 +10,27 @@ const DIR: &str = "/etc/ssh/sshd_config.d";
 const AMBIGUOUS: crate::language::Msg = crate::language::Msg("server.ssh.port_ambiguous");
 const SOCKET: crate::language::Msg = crate::language::Msg("server.ssh.socket_custom");
 const GENERATOR: &str = "/usr/lib/systemd/system-generators/sshd-socket-generator";
+const GENERATED: &str = "/run/systemd/generator/ssh.socket.d/addresses.conf";
+const SOCKET_DIR: &str = "/etc/systemd/system/ssh.socket.d";
 pub(super) const SOCKET_QUERY: &[&str] = &[
     "show",
     "--no-pager",
-    "--property=Id,LoadState,ActiveState,UnitFileState,Listen,Triggers,Accept,NeedDaemonReload,FragmentPath,DropInPaths",
+    "--property=Id,LoadState,ActiveState,UnitFileState,Listen,Triggers,Accept,BindIPv6Only,NeedDaemonReload,FragmentPath,DropInPaths",
     "--",
     "ssh.socket",
 ];
 
+fn conf_name(name: &str) -> bool {
+    name.ends_with(".conf")
+        && !name.starts_with('.')
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
 pub(super) fn path(name: &str) -> Result<PathBuf> {
-    ensure!(
-        name.ends_with(".conf")
-            && !name.starts_with('.')
-            && name.len() <= 255
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
-        AMBIGUOUS
-    );
+    ensure!(conf_name(name), AMBIGUOUS);
     Ok(host::path(DIR).join(name))
 }
 
@@ -189,14 +193,149 @@ pub(super) fn validation_file(
     Ok(file)
 }
 
+// Match both the manager's effective drop-ins and the directory on disk.
+// A file added since the last daemon-reload must not acquire control as a
+// side effect of arming recovery. Never accept a path from the request.
+fn socket_directory(expected: Option<&str>) -> Result<PathBuf> {
+    let dir = host::path(SOCKET_DIR);
+    if expected.is_none() && !dir.is_symlink() && !dir.try_exists()? {
+        return Ok(dir);
+    }
+    host::trusted(dir.parent().ok_or(SOCKET)?, true)?;
+    host::trusted(&dir, true)?;
+    let mut found = false;
+    for (index, item) in fs::read_dir(&dir)?.enumerate() {
+        ensure!(index < 128, SOCKET);
+        let name = item?.file_name();
+        if name.as_encoded_bytes().ends_with(b".conf") {
+            ensure!(!found && expected.is_some_and(|s| name == s), SOCKET);
+            found = true;
+        }
+    }
+    ensure!(found == expected.is_some(), SOCKET);
+    Ok(dir)
+}
+
+pub(super) fn socket_path(name: &str) -> Result<PathBuf> {
+    ensure!(conf_name(name) && name != "addresses.conf", SOCKET);
+    Ok(socket_directory(Some(name))?.join(name))
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DropIn {
+    name: String,
+    file: host::Document,
+}
+
+impl DropIn {
+    // This deliberately isn't a general-purpose systemd parser. Require one
+    // reset, one explicit wildcard per family and the separate IPv6 binding.
+    // Even formatting, comments and trailing newlines survive the edit.
+    fn retarget(&self, before: u16, after: u16) -> Result<Self> {
+        ensure!(
+            before != 0
+                && after != 0
+                && self.file.mode & 0o111 == 0
+                && self.file.text.len() <= 16 * 1024,
+            SOCKET
+        );
+        let mut section = false;
+        let mut reset = false;
+        let mut separate = false;
+        let mut families = BTreeSet::new();
+        let mut out = String::new();
+        let old = before.to_string();
+        for raw in self.file.text.split_inclusive('\n') {
+            let line = raw.trim_end_matches(['\n', '\r', ' ', '\t']);
+            ensure!(!line.ends_with('\\') && !line.contains('\r'), SOCKET);
+            let body = line.trim_start_matches([' ', '\t']);
+            if body.is_empty() || body.starts_with(['#', ';']) {
+                out.push_str(raw);
+                continue;
+            }
+            if !section {
+                ensure!(body == "[Socket]", SOCKET);
+                section = true;
+            } else {
+                let (key, value) = body.split_once('=').ok_or(SOCKET)?;
+                match (
+                    key.trim_end_matches([' ', '\t']),
+                    value.trim_start_matches([' ', '\t']),
+                ) {
+                    ("BindIPv6Only", "ipv6-only") if !separate => separate = true,
+                    ("ListenStream", "") if !reset => reset = true,
+                    ("ListenStream", stream) if reset => {
+                        let address = stream.strip_suffix(&old).ok_or(SOCKET)?;
+                        ensure!(
+                            matches!(address, "0.0.0.0:" | "[::]:") && families.insert(address),
+                            SOCKET
+                        );
+                        out.push_str(&line[..line.len() - old.len()]);
+                        out.push_str(&after.to_string());
+                        out.push_str(&raw[line.len()..]);
+                        continue;
+                    }
+                    _ => bail!(SOCKET),
+                }
+            }
+            out.push_str(raw);
+        }
+        ensure!(
+            separate && families.len() == 2 && out.len() <= 16 * 1024,
+            SOCKET
+        );
+        Ok(Self {
+            name: self.name.clone(),
+            file: host::Document {
+                text: out,
+                mode: self.file.mode,
+            },
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Socket {
     pub port: u16,
     addresses: BTreeSet<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drop_in: Option<DropIn>,
 }
 
 impl Socket {
+    pub fn source(&self) -> Option<String> {
+        self.drop_in
+            .as_ref()
+            .map(|d| format!("{SOCKET_DIR}/{}", d.name))
+    }
+
+    pub fn edit(&self, port: u16) -> Result<Option<Edit>> {
+        let Some(drop_in) = &self.drop_in else {
+            return Ok(None);
+        };
+        let revised = drop_in.retarget(self.port, port)?;
+        Ok(Some(Edit {
+            name: revised.name,
+            before: drop_in.file.clone(),
+            after: revised.file,
+        }))
+    }
+
+    pub fn expect(&self, actual: &Self, port: u16) -> Result<()> {
+        let drop_in = self
+            .drop_in
+            .as_ref()
+            .map(|d| d.retarget(self.port, port))
+            .transpose()?;
+        ensure!(
+            actual.port == port && actual.addresses == self.addresses && actual.drop_in == drop_in,
+            crate::language::Msg("server.ssh.generator")
+        );
+        Ok(())
+    }
+
     pub fn parse(raw: &str, active: bool) -> Result<Self> {
         let field = |name| host::property(raw, name).unwrap_or("");
         ensure!(
@@ -210,10 +349,6 @@ impl Socket {
                 && matches!(
                     field("FragmentPath"),
                     "/usr/lib/systemd/system/ssh.socket" | "/lib/systemd/system/ssh.socket"
-                )
-                && matches!(
-                    field("DropInPaths"),
-                    "" | "/run/systemd/generator/ssh.socket.d/addresses.conf"
                 ),
             SOCKET
         );
@@ -247,7 +382,38 @@ impl Socket {
                 SOCKET
             );
         }
-        Ok(Self { port, addresses })
+        let paths = field("DropInPaths")
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        let drop_in = match paths.as_slice() {
+            [] | [GENERATED] => {
+                socket_directory(None)?;
+                None
+            }
+            [custom] | [GENERATED, custom] => {
+                ensure!(
+                    addresses.len() == 2 && field("BindIPv6Only") == "ipv6-only",
+                    SOCKET
+                );
+                let name = custom
+                    .strip_prefix(SOCKET_DIR)
+                    .and_then(|v| v.strip_prefix('/'))
+                    .ok_or(SOCKET)?;
+                let file = host::read(&socket_path(name)?)?;
+                let drop_in = DropIn {
+                    name: name.into(),
+                    file,
+                };
+                drop_in.retarget(port, port)?;
+                Some(drop_in)
+            }
+            _ => bail!(SOCKET),
+        };
+        Ok(Self {
+            port,
+            addresses,
+            drop_in,
+        })
     }
 
     // daemon-reload can change Listen in systemd before the kernel has
@@ -277,8 +443,8 @@ impl Socket {
         Ok(())
     }
 
-    // Only the system-supplied generator may update ssh.socket. Prove the
-    // addresses are unchanged after generator execution, before restarting.
+    // Prove both the effective addresses and the exact local file after
+    // generator execution, before restarting.
     pub async fn activate(
         &self,
         port: u16,
@@ -290,10 +456,7 @@ impl Socket {
             .map_err(|error| crate::language::Msg("server.ssh.socket_update").because(error))?;
         let current = host::system_status(SOCKET_QUERY).await?;
         let actual = Self::parse(&current, false)?;
-        ensure!(
-            actual.port == port && actual.addresses == self.addresses,
-            crate::language::Msg("server.ssh.generator")
-        );
+        self.expect(&actual, port)?;
         if service_live {
             let service = host::service().await?;
             ensure!(service.activation.as_ref() == Some(&actual), SOCKET);

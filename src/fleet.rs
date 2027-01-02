@@ -874,6 +874,15 @@ impl Fleet {
         }
     }
     fn check_ssh_version(version: &str, op: &str, data: &Value) -> Result<()> {
+        // Earlier 0.20 candidates predate coordinated SSH/Fail2ban trials.
+        // Check the current connection again after approval or reconnect.
+        if crate::ssh_admin::port_sync(op, data) {
+            let required = semver::Version::parse("0.20.0-rc.3")?;
+            ensure!(
+                semver::Version::parse(version).is_ok_and(|v| v.cmp_precedence(&required).is_ge()),
+                crate::language::Msg("server.automation.agent_ssh_sync")
+            );
+        }
         // Agents from 0.19 recheck the SSH listener before adding restrictions.
         // Keep inspection, alerts and lifting an existing ban available.
         if matches!(op, "ssh-protection-plan" | "ssh-protection-apply") && data["action"] != "unban"
@@ -1988,6 +1997,30 @@ mod tests {
     }
 
     #[test]
+    fn ssh_sync_rechecks_the_current_agent_for_both_plans() -> Result<()> {
+        for suffix in ["plan", "apply"] {
+            for (path, data) in [
+                ("ssh-config", json!({"sync_protection":true})),
+                ("ssh-protection", json!({"action":"sync-port"})),
+            ] {
+                let op = format!("{path}-{suffix}");
+                for version in ["", "0.19.0-rc.1", "0.20.0-rc.2", "0.20.0-rc.2+local"] {
+                    let error = Fleet::check_ssh_version(version, &op, &data).unwrap_err();
+                    assert_eq!(
+                        crate::problem::presentation(&error).unwrap().key,
+                        "server.automation.agent_ssh_sync"
+                    );
+                }
+                for version in ["0.20.0-rc.3", "0.20.0-rc.10", "0.20.0", "0.21.0-rc.1"] {
+                    Fleet::check_ssh_version(version, &op, &data)?;
+                }
+                Fleet::check_ssh_version("0.20.0-rc.2", &op, &json!({}))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_jail_keeps_inspection_and_unban_without_new_restrictions() -> Result<()> {
         let old = "0.18.1-rc.2";
         for op in ["ssh-protection", "ssh-protection-sample"] {
@@ -2497,6 +2530,8 @@ mod tests {
             ("package-configure", "error", false),
             ("package-configure-plan", "drop", false),
             ("ssh-config-plan", "drop", false),
+            ("ssh-protection-plan", "drop", false),
+            ("ssh-protection-apply", "drop", true),
             ("ssh-config-apply", "drop", true),
             ("ssh-mfa-confirm", "unknown", true),
             ("ssh-config-revert", "drop", true),

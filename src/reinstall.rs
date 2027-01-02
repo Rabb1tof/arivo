@@ -475,6 +475,9 @@ pub(crate) async fn execute(
     let (binary, home) = (Path::new(BIN), Path::new(HOME));
     let original = file_digest(binary)?;
     let candidate = file_digest(&std::env::current_exe()?)?;
+    if !agent {
+        crate::routes::dashboard_switch(root, false).await?;
+    }
     let mut checksum = String::new();
     prepare_switch(
         stop(svc, docker),

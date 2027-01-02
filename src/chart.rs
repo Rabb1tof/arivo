@@ -3,6 +3,7 @@
 use crate::metrics::{Host, Point, Snapshot};
 use anyhow::{Result, ensure};
 use flate2::{Compression, Crc, write::ZlibEncoder};
+use jiff::{Timestamp, tz::TimeZone};
 use std::io::Write;
 
 const W: usize = 800;
@@ -95,6 +96,7 @@ impl Canvas {
                 '!' => [0, 0, 95, 0, 0],
                 '.' => [0, 96, 96, 0, 0],
                 '-' => [8; 5],
+                '+' => [8, 8, 62, 8, 8],
                 '/' => [64, 32, 8, 2, 1],
                 ' ' => [0; 5],
                 _ => anyhow::bail!(crate::language::Msg("server.delivery.chart")),
@@ -165,10 +167,32 @@ pub(crate) fn describe(bytes: &mut Vec<u8>, tag: &str, legend: &str) -> Result<(
     Ok(())
 }
 
+fn chart_time(ts: i64, zone: Option<&TimeZone>) -> Result<time::OffsetDateTime> {
+    let Some(zone) = zone else {
+        return crate::util::moscow_time(ts)
+            .ok_or(crate::language::Msg("server.delivery.time").into());
+    };
+    let offset = zone.to_offset(Timestamp::from_second(ts)?);
+    time::OffsetDateTime::from_unix_timestamp(ts)?
+        .checked_to_offset(time::UtcOffset::from_whole_seconds(offset.seconds())?)
+        .ok_or(crate::language::Msg("server.delivery.time").into())
+}
+
+fn offset_label(date: time::OffsetDateTime) -> String {
+    let seconds = date.offset().whole_seconds();
+    let minutes = seconds.unsigned_abs() / 60;
+    format!(
+        "{}{:02}{:02}",
+        if seconds < 0 { '-' } else { '+' },
+        minutes / 60,
+        minutes % 60
+    )
+}
+
 // A compact status card for the private bot menu and connector previews.
 // Rasterize the landscape on a 200 x 50 pixel grid. Only numeric sensor
 // values are placed in the image. Host names and logs stay in the caption.
-pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
+pub fn cover(s: &Snapshot, now: i64, zone: Option<&TimeZone>) -> Result<Vec<u8>> {
     ensure!(s.ts > 0, crate::language::Msg("server.delivery.snapshot"));
     let mut image = Canvas(vec![0; (W + 1) * H]);
     let ridge = |x: usize, base: usize, peaks: &[(usize, usize)]| -> usize {
@@ -286,11 +310,16 @@ pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
         }
     }
     image.text(104, 51, "ARIVO", 6, 3)?;
-    let minutes = (s.ts / 60 + 180).rem_euclid(1440);
+    let reading = chart_time(s.ts, zone)?;
+    let offset = if zone.is_some() {
+        offset_label(reading)
+    } else {
+        "MSK".to_owned()
+    };
     image.text(
         38,
         135,
-        &format!("{:02}:{:02} MSK", minutes / 60, minutes % 60),
+        &format!("{:02}:{:02} {offset}", reading.hour(), reading.minute()),
         2,
         2,
     )?;
@@ -389,7 +418,14 @@ impl Series {
     }
 }
 
-pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -> Result<Vec<u8>> {
+pub fn render(
+    points: &[Point],
+    host: &Host,
+    page: &str,
+    now: i64,
+    hours: u16,
+    zone: Option<&TimeZone>,
+) -> Result<Vec<u8>> {
     use Series::*;
     ensure!(
         matches!(hours, 1 | 6 | 24 | 168),
@@ -464,8 +500,12 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
     } else {
         format!("{hours}h")
     };
-    image.text(R - 99, 32, &duration, 2, 3)?;
-    image.text(R - 35, 32, "MSK", 2, 2)?;
+    if zone.is_some() {
+        image.text(R - 35, 32, &duration, 2, 3)?;
+    } else {
+        image.text(R - 99, 32, &duration, 2, 3)?;
+        image.text(R - 35, 32, "MSK", 2, 2)?;
+    }
     for i in 0..=4 {
         let y = B - i * (B - Y) / 4;
         image.rect(X, y, R - X + 1, 1, 1);
@@ -486,8 +526,12 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         let x = X + tick * (R - X) / 4;
         image.rect(x, Y, 1, B - Y, 1);
         let ts = start + (end - start) * tick as i64 / 4;
-        let date =
-            crate::util::moscow_time(ts).ok_or(crate::language::Msg("server.delivery.time"))?;
+        let date = chart_time(ts, zone)?;
+        // The same local hour can occur twice. The signed offset under
+        // each tick distinguishes these instants without moving samples.
+        if zone.is_some() {
+            image.text(x - 30, B + 35, &offset_label(date), 2, 2)?;
+        }
         let label = if end - start >= 4 * 86400 {
             format!(
                 "{:04}-{:02}-{:02}",
@@ -588,6 +632,48 @@ mod tests {
     }
 
     #[test]
+    fn recipient_zone_changes_clock_labels_without_shifting_samples_across_dst() -> Result<()> {
+        let zone = TimeZone::get("Europe/Berlin")?;
+        let end = 1_729_989_000 + 3600;
+        let first = chart_time(end - 3600, Some(&zone))?;
+        let last = chart_time(end, Some(&zone))?;
+        assert_eq!(first.time(), last.time());
+        assert_eq!(offset_label(first), "+0200");
+        assert_eq!(offset_label(last), "+0100");
+        assert_eq!(
+            offset_label(chart_time(end, Some(&TimeZone::get("America/St_Johns")?))?),
+            "-0230"
+        );
+        let points = (0..=60)
+            .map(|i| Point {
+                ts: end - 3600 + i * 60,
+                step: 60,
+                usage: Usage {
+                    cpu: Some(i as f64),
+                    ..Default::default()
+                },
+                cpu_max: None,
+                ram_max: None,
+            })
+            .collect::<Vec<_>>();
+        let chart = |zone| render(&points, &Host::default(), "/cpu", end, 1, zone);
+        let legacy = pixels(&chart(None)?)?;
+        let local = pixels(&chart(Some(&zone))?)?;
+        let plot = Y * (W + 1)..(B + 1) * (W + 1);
+        assert_eq!(legacy[plot.clone()], local[plot]);
+        assert_ne!(legacy[(B + 1) * (W + 1)..], local[(B + 1) * (W + 1)..]);
+        let snapshot = Snapshot {
+            ts: end,
+            ..Default::default()
+        };
+        assert_ne!(
+            cover(&snapshot, end, None)?,
+            cover(&snapshot, end, Some(&zone))?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn short_history_fills_the_chart_but_does_not_invent_new_measurements() -> Result<()> {
         let now = 1_800_000_000;
         for (hours, step, points) in [(6, 60, 30), (168, 600, 4), (168, 600, 250)] {
@@ -604,7 +690,7 @@ mod tests {
                     ram_max: None,
                 })
                 .collect::<Vec<_>>();
-            let image = pixels(&render(&rows, &Host::default(), "/cpu", now, hours)?)?;
+            let image = pixels(&render(&rows, &Host::default(), "/cpu", now, hours, None)?)?;
             let present = |x: usize| (Y..=B).any(|y| image[y * (W + 1) + x + 1] == 4);
             assert!(present(X + 2) && present((X + R) / 2));
             assert!(!present(R));
@@ -634,7 +720,8 @@ mod tests {
                     &host,
                     "/cpu",
                     end,
-                    hours
+                    hours,
+                    None
                 )
                 .is_err()
             );
@@ -644,7 +731,8 @@ mod tests {
                     &host,
                     "/cpu",
                     end,
-                    hours
+                    hours,
+                    None
                 )
                 .is_ok()
             );
@@ -655,7 +743,8 @@ mod tests {
                 &host,
                 "/cpu",
                 end,
-                2
+                2,
+                None
             )
             .is_err()
         );
@@ -663,7 +752,7 @@ mod tests {
             .filter(|i| *i < 483 || *i > 526)
             .map(|i| point(end - 604800 + i * 600, 600))
             .collect::<Vec<_>>();
-        let png = render(&points, &host, "/cpu", end, 168)?;
+        let png = render(&points, &host, "/cpu", end, 168, None)?;
         let mut raw = Vec::new();
         let mut pos = 8;
         while pos < png.len() {
@@ -716,6 +805,7 @@ mod tests {
             "/status",
             now,
             24,
+            None,
         )?;
         println!(
             "chart render us={} png_bytes={} canvas_bytes={}",
@@ -757,6 +847,7 @@ mod tests {
                 "/status",
                 now,
                 24,
+                None,
             )
             .is_err()
         );
@@ -770,6 +861,7 @@ mod tests {
                 "/status",
                 now,
                 24,
+                None,
             )
             .is_err()
         );
@@ -836,9 +928,9 @@ mod tests {
                     },
                     ..Default::default()
                 };
-                cover(&s, now)?
+                cover(&s, now, None)?
             } else {
-                render(&points, &host, page, now, 24)?
+                render(&points, &host, page, now, 24, None)?
             };
             println!(
                 "image {page} us={} bytes={}",
@@ -871,7 +963,7 @@ mod tests {
                 )?;
             }
         }
-        assert!(cover(&Snapshot::default(), now).is_err());
+        assert!(cover(&Snapshot::default(), now, None).is_err());
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ module.exports = async function dashboard(page, owner, node = 'local', sni = '')
   assert.match(os.hostname(), /^arivo-lab-/);
   assert.notEqual(process.getuid(), 0);
   const { origin } = new URL(page.url());
-  const target = origin + '/#traefik-dashboard/' + encodeURIComponent(node);
+  const target = origin + '/traefik.html#' + encodeURIComponent(node);
   const proxy = origin + '/#proxy';
   const endpoint = '/nodes/' + encodeURIComponent(node) + '/traefik-dashboard';
   const frame = '#traefik-dashboard';
@@ -47,6 +47,12 @@ module.exports = async function dashboard(page, owner, node = 'local', sni = '')
   const mounted = async () => {
     await page.locator(frame).waitFor(wait);
     assert.equal(page.url(), target);
+    assert.equal(await page.locator('#side,#head,.card').count(), 0);
+    assert(
+      await page
+        .locator(frame)
+        .evaluate((el) => el.clientHeight === innerHeight && el.clientWidth === innerWidth),
+    );
     assert.equal(await page.locator(frame).getAttribute('sandbox'), 'allow-scripts');
     const child = page.frameLocator(frame);
     await child.getByText('Entrypoints', { exact: true }).first().waitFor(wait);
@@ -172,6 +178,7 @@ module.exports = async function dashboard(page, owner, node = 'local', sni = '')
     controller = null;
     await page.locator('#dashboard-host [data-action=retry]').press('Enter');
     await mounted();
+    await page.goto(proxy);
     await page.locator('#side [data-action=account]').click();
     await page.locator('dialog [data-action=sign-out]').first().click();
     await page.locator(login).waitFor();

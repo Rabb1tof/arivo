@@ -80,9 +80,12 @@ module.exports = async function channelLanguages(browser) {
       ru: 'Arivo · Проверка подключения',
       de: 'Arivo · Verbindungstest',
     };
-    const example = view.locator('[lang=' + tag + ']');
+    const example = view.locator('[lang=' + tag + '] b');
     await example.waitFor();
     assert.equal(await example.innerText(), text[tag]);
+    const details = await view.locator('[data-message-details]').innerText();
+    assert.match(details, /UTC/);
+    assert.match(details, /Telegram|Discord|[Ww]ebhook|почта|Вебхук|E-Mail|Email/i);
   };
   const saved = (id, tag) => by('[data-message-language=' + id + '] [lang=' + tag + ']').waitFor();
   let release;
@@ -260,6 +263,63 @@ module.exports = async function channelLanguages(browser) {
     assert.deepEqual(change.routes.urgent, ['mail']);
     assert.deepEqual(change.routes.summary.sort(), ['discord', 'telegram']);
     assert.equal(writes.length, 3);
+    await page.goto(origin + '/#integrations');
+    const timezone = by('dialog [name=message_timezone]');
+    const details = view.locator('[data-message-details]');
+    const earlier = channels.telegram.language_revision;
+    await edit('telegram');
+    await timezone.selectOption('Europe/Moscow');
+    await details.filter({ hasText: 'Europe/Moscow' }).waitFor();
+    assert.match(await details.innerText(), /UTC\+03:00/);
+    assert.match(await details.innerText(), /Verbindung|Testnachricht|Benachrichtigungen/);
+    assert.equal(await select.inputValue(), 'de');
+    await submit();
+    assert.deepEqual(writes.at(-1), {
+      channel: 'telegram',
+      config: { timezone: 'Europe/Moscow', language_revision: earlier },
+    });
+    await by('[data-message-language=telegram]').filter({ hasText: 'Europe/Moscow' }).waitFor();
+    assert.equal(savedRules.length, 1);
+    await test('telegram');
+    await details.filter({ hasText: 'Europe/Moscow' }).waitFor();
+    assert.match(await by('dialog').innerText(), /Deutsch/);
+    await dismiss();
+    await edit('telegram');
+    assert.equal(await timezone.inputValue(), 'Europe/Moscow');
+    await select.selectOption('ru');
+    await details.filter({ hasText: 'Время' }).waitFor();
+    assert.match(await details.innerText(), /UTC\+03:00/);
+    assert.equal(await timezone.inputValue(), 'Europe/Moscow');
+    await captureScreen(page, 'channel-zone-ru');
+    await dismiss();
+    await edit('mail');
+    assert.equal(await timezone.inputValue(), '');
+    const nepal = (await timezone.locator('option[value="Asia/Kathmandu"]').count())
+      ? 'Asia/Kathmandu'
+      : 'Asia/Katmandu';
+    await timezone.selectOption(nepal);
+    await details.filter({ hasText: 'UTC+05:45' }).waitFor();
+    await select.selectOption('de');
+    const mailRevision = channels.mail.language_revision;
+    const chosen = await timezone.inputValue();
+    await submit();
+    assert.deepEqual(writes.at(-1), {
+      channel: 'mail',
+      config: { language: 'de', timezone: chosen, language_revision: mailRevision },
+    });
+    await edit('telegram');
+    await timezone.selectOption('');
+    await preview('de');
+    await submit();
+    assert.equal(writes.at(-1).config.timezone, '');
+    assert.equal(channels.telegram.language, 'de');
+    assert.equal(channels.mail.timezone, chosen);
+    assert.equal(api.commands('panel/test-channel').length, 1);
+    assert.equal(savedRules.length, 1);
+    assert.equal(
+      await page.evaluate(async () => (await import('/language.js')).languageDiagnostics().missing),
+      0,
+    );
     assert.deepEqual(errors, []);
     api.check();
     await done();

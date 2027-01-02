@@ -99,9 +99,16 @@ pub(super) async fn telegram_answer(
     cmd: &str,
 ) -> Result<String> {
     let language = crate::language::resolve("telegram", "en");
-    Ok(answer_for(node, fleet, cmd, &Choice::default(), language)
-        .await?
-        .text)
+    Ok(answer_for(
+        node,
+        fleet,
+        cmd,
+        &Choice::default(),
+        language,
+        &DisplayClock::new(""),
+    )
+    .await?
+    .text)
 }
 
 async fn projects_for(
@@ -156,12 +163,15 @@ fn project_summary(language: Language, host: &str, deployments: &[Value]) -> Str
 
 struct Answer {
     text: String,
-    chart: bool,
+    chart_at: Option<i64>,
 }
 
 impl Answer {
     fn plain(text: String) -> Self {
-        Self { text, chart: false }
+        Self {
+            text,
+            chart_at: None,
+        }
     }
 }
 
@@ -201,6 +211,7 @@ async fn answer_for(
     cmd: &str,
     choice: &Choice,
     language: Language,
+    clock: &DisplayClock,
 ) -> Result<Answer> {
     if cmd == "/nodes" {
         return Ok(Answer::plain(choice.overview(node, fleet, language).await?));
@@ -232,10 +243,13 @@ async fn answer_for(
     let size = |n| size_text(n).render(language);
     let ratio = |n, total| ratio_text(n, total).render(language);
     let percent = |v| percent_text(v).render(language);
-    let report = |title: &str, body: String| format!("{}\n\n{body}", header(language, &s, title));
+    let report =
+        |title: &str, body: String| format!("{}\n\n{body}", header(language, &s, title, clock));
     let answer = match cmd {
         "/start" => language.format("telegram.welcome", &json!({"server":host})),
-        "/status" => server_summary(&s, host).render(language),
+        "/status" => clock
+            .reading(&server_summary(&s, host), s.ts)
+            .render(language),
         "/cpu" => {
             let [one, five, fifteen] = s.load.map(|v| (v * 100.).round() / 100.);
             report(
@@ -316,7 +330,7 @@ async fn answer_for(
                 });
             list(
                 language,
-                &header(language, &s, "telegram.top_title"),
+                &header(language, &s, "telegram.top_title", clock),
                 top.collect(),
             )
         }
@@ -387,7 +401,7 @@ async fn answer_for(
                 events
                     .iter()
                     .take(8)
-                    .map(|event| event_for(language, event))
+                    .map(|event| event_for(language, event, clock))
                     .collect(),
             )
         }
@@ -395,7 +409,13 @@ async fn answer_for(
     };
     Ok(Answer {
         text: answer,
-        chart: cmd == "/start" || scope::CHARTS.contains(&cmd),
+        // The welcome card has its own freshness indicator. Metric charts
+        // must describe the reading used to compose this particular reply.
+        chart_at: if cmd == "/start" {
+            Some(now())
+        } else {
+            (scope::CHARTS.contains(&cmd) && s.ts > 0 && s.ts.abs_diff(now()) < 60).then_some(s.ts)
+        },
     })
 }
 
@@ -668,13 +688,14 @@ impl Notifications {
             !document || caption.encode_utf16().count() <= 1024,
             Msg("server.delivery.oversize")
         );
-        let mut payload = telegram_payload(&ch.address, caption);
-        if let Some(command) = &cmd {
-            payload["reply_markup"] = match &display {
+        let keyboard = if let Some(command) = &cmd {
+            Some(match &display {
                 Some(saved) if valid_keyboard(&saved.keyboard) => saved.keyboard.clone(),
                 _ => view.keyboard(node, fleet, command, ch, language).await?,
-            };
-        }
+            })
+        } else {
+            None
+        };
         let mut edit = cmd.as_ref().and(menu);
         let was_photo = edit.is_some() && last_photo[0].as_i64() == edit;
         let page = cmd.as_deref().unwrap_or("/status");
@@ -682,8 +703,11 @@ impl Notifications {
         let hours = display
             .as_ref()
             .map_or_else(|| view.hours(ch), |saved| saved.hours);
+        let illustrated = (!wording.description.is_empty())
+            .then(|| format!("{message}\n\n{}", wording.description));
+        let photo_caption = illustrated.as_deref().unwrap_or(message);
         let wants_photo = ch.charts
-            && message.encode_utf16().count() <= 1024
+            && photo_caption.encode_utf16().count() <= 1024
             && display.as_ref().is_none_or(|saved| saved.chart)
             && (summary.is_some()
                 || page == "/start"
@@ -692,14 +716,17 @@ impl Notifications {
         // persisted just the id and minute, so refresh it on first use.
         let mut reuse = !fresh
             && wants_photo
+            && wording.chart_at.is_none_or(|at| at.abs_diff(now()) < 60)
             && was_photo
             && last_photo[1] == minute
             && last_photo[2] == page
             && last_photo[3] == selected
             && last_photo[4] == hours
-            && last_photo[5] == wording.tag;
+            && last_photo[5] == wording.tag
+            && last_photo[6].as_str().unwrap_or_default() == wording.timezone;
         let mut picture = if wants_photo && !reuse {
-            media::delivery_picture(node, fleet, id, selected, page, hours, language).await?
+            media::delivery_picture(node, fleet, id, selected, page, hours, (language, wording))
+                .await?
         } else {
             None
         };
@@ -718,10 +745,19 @@ impl Notifications {
             if was_photo && edit.is_some() && picture.is_none() && !reuse {
                 replace = edit.take();
             }
+            let mut payload = telegram_payload(
+                &ch.address,
+                if picture.is_some() || reuse {
+                    photo_caption
+                } else {
+                    caption
+                },
+            );
+            if let Some(menu) = &keyboard {
+                payload["reply_markup"] = menu.clone();
+            }
             if let Some(mid) = edit {
                 payload["message_id"] = json!(mid);
-            } else {
-                payload.as_object_mut().unwrap().remove("message_id");
             }
             let url = |method| self.telegram_url(&ch.secret, method);
             let request = if document {
@@ -735,7 +771,7 @@ impl Notifications {
                 photo_request(client, url(method), &payload, png)
             } else if reuse {
                 client.post(url("editMessageCaption")).json(&json!({
-                    "chat_id":ch.address,"message_id":edit,"caption":message,
+                    "chat_id":ch.address,"message_id":edit,"caption":photo_caption,
                     "caption_entities":payload["entities"],"reply_markup":payload["reply_markup"]
                 }))
             } else {
@@ -800,9 +836,17 @@ impl Notifications {
                         wording.tag
                     ]))
                 } else {
-                    picture
-                        .is_some()
-                        .then(|| json!([mid, minute, page, selected, hours, wording.tag]))
+                    picture.is_some().then(|| {
+                        json!([
+                            mid,
+                            minute,
+                            page,
+                            selected,
+                            hours,
+                            wording.tag,
+                            wording.timezone
+                        ])
+                    })
                 };
                 update = Some((mid, photo));
             }
@@ -876,24 +920,30 @@ impl Notifications {
                 } else {
                     None
                 };
-                let language = node
+                let (language, zone) = node
                     .db
-                    .run(|db| locales::destination(db, "telegram"))
+                    .run(|db| locales::preferences(db, "telegram"))
                     .await?;
-                let mut answer = tokio::time::timeout(
+                let answer = tokio::time::timeout(
                     Duration::from_secs(5),
-                    answer_for(node, fleet, cmd, &choice, language),
+                    answer_for(
+                        node,
+                        fleet,
+                        cmd,
+                        &choice,
+                        language,
+                        &DisplayClock::new(&zone),
+                    ),
                 )
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_else(|| Answer::plain(language.format("telegram.failed", &json!({}))));
+                let chart = answer.chart_at.filter(|_| ch.charts).map(|at| (cmd, at));
                 let display = Display {
                     keyboard: choice.keyboard(node, fleet, cmd, ch, language).await?,
                     hours: choice.hours(ch),
-                    chart: ch.charts
-                        && answer.chart
-                        && append_legend(&mut answer.text, language, cmd),
+                    chart: chart.is_some(),
                 };
                 // Commit the reply and the polling cursor together. A restart
                 // between two updates must not replay the first command.
@@ -909,14 +959,15 @@ impl Notifications {
                                 && v.secret == channel.secret),
                             crate::language::Msg("server.delivery.telegram_settings")
                         );
-                        // If a language edit raced the read-only fetch, leave
+                        // If a preference edit raced the read-only fetch, leave
                         // the cursor unchanged and read the view again.
-                        ensure!(locales::destination(&tx,"telegram")?.tag()==language.tag(),Msg("server.delivery.telegram_settings"));
+                        let (live, timezone) = locales::preferences(&tx, "telegram")?;
+                        ensure!(live.tag()==language.tag() && timezone == zone,Msg("server.delivery.telegram_settings"));
                         // Do not play back superseded menu pages after an outage.
                         tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel='telegram' AND state IN ('waiting','failed') AND (tries>0 OR due>0) AND EXISTS(SELECT 1 FROM kv WHERE k='tg-reply:'||deliveries.id)",[])?;
                         enqueue(&tx, "telegram", &choice.server, &answer.text, true)?;
                         let id=tx.last_insert_rowid();
-                        locales::remember(&tx,id,"telegram",language,None)?;
+                        locales::remember(&tx,id,"telegram",language,&zone,None,chart)?;
                         crate::store::put(&tx,&format!("tg-display:{id}"),&display)?;
                         crate::store::put(&tx,&format!("tg-reply:{id}"),&cmd)?;
                         crate::store::put(&tx,"tg-choice",&choice)?;

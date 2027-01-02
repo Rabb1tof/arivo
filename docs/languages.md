@@ -10,29 +10,33 @@ English is the default in builds with language support. Choose **English**, **Р
 
 ## Before and after sign-in
 
-On the setup or sign-in page, open the language list beside the Arivo logo. You can switch languages without losing what you typed. This choice lasts until sign-in. A public SSH invitation has its own temporary choice, even if you previously used the same tab for the panel.
+On the setup or sign-in page, open the language list beside the Arivo logo. The browser remembers the selected language for this panel address, including after signing out, reloading or restarting the browser. Other open tabs at the same address switch without submitting forms or losing drafts. A public SSH invitation has its own temporary language and leaves your saved choice unchanged.
+
+If you explicitly choose a language on the sign-in page, Arivo saves it to your account after you successfully sign in **in that tab**. Reloading the sign-in page preserves the choice. If you sign in without making a new choice, your account preference takes priority. Another tab can update the visible language without writing to your account. When several people share a browser, the sign-in screen can show the last language used there.
 
 After sign-in, select the current language near the bottom of the sidebar. In a collapsed sidebar, use the **Display language** icon. On a phone, open the menu first. Members without assigned servers can choose a language on the empty screen. Choose a language and wait for confirmation. The panel saves it for your account, including when you sign in on another device. If a change fails, check connectivity and choose **Try again**. A language change neither submits the current form nor confirms a pending operation.
 
-On an upgraded installation with no saved choice, sign-in starts in English. Select **Русский** on that screen if needed, then select it in the sidebar after signing in. The account preference takes precedence over the temporary choice. Signing out clears the account view. Another person can use the same device without inheriting your language.
+A browser with no supported saved language starts in English. Arivo keeps only language tags for these preferences in browser storage. If browser storage is blocked, the current page still works and the account can retain its choice. If saving the language after sign-in fails, you stay signed in. Open **Display language** and select **Try again**.
 
-## Set a destination language
+<a id="set-a-destination-language"></a>
 
-1. Under **Integrations**, choose a connected destination, open **Settings** and find **Message language**. You need permission to configure this destination. Changing your own display language grants no additional access.
-2. Select the language for the people who will read the messages. The preview uses the draft selection and sends nothing. The settings form stays in your panel language.
-3. Save the change. When changing only the language, leave the existing connection and secret fields alone. If someone else changed the configuration, reopen it and review the current destination before saving again.
-4. To send a real test, select **Send test**, review the saved destination and language and confirm only if you intend to contact that recipient. Use a disposable destination for testing.
+## Set a destination language and time zone
 
-An example team keeps the owner’s panel in Russian and the operator’s panel in German. Both can read the same event while the destinations below use different languages.
+1. Open **Integrations**, choose a connected destination and select **Settings**. You need permission to configure this destination.
+2. Select **Message language** and **Message time zone** independently. The preview shows the draft in the recipient’s language and sends nothing. The form stays in your panel language.
+3. Save the settings. Leave connection and secret fields unchanged when editing these preferences. If another person saved changes first, reopen the settings and verify the current recipient.
+4. To check delivery, choose a test destination you control. Select **Send test**, review the saved recipient, language and time zone, then confirm to send a real message.
 
-| Destination | Example language | What stays the same |
-|---|---|---|
-| Telegram | Deutsch | Chat, selected server and slash commands such as `/status` |
-| Discord | English | Webhook and destination thread |
-| Email | Русский | SMTP connection, sender and recipient |
-| HTTPS webhook | Deutsch | JSON fields `source`, `ts` and `message`, timestamp and idempotency key on retry |
+As of 0.20.0-rc.3, the selected zone applies to new messages and charts. **Original times (UTC or MSK)** preserves the previous behavior, including UTC for SSH alerts and Moscow time for daily summaries. Changing the display zone leaves send times and job schedules unchanged.
 
-If you change only email to English, new emails use English. A queued Russian email keeps its original body and `Message-ID` on retry. Under **Recent deliveries**, distinguish the message as sent from the status displayed in your language. Other destinations, subscriptions, schedules and the active incident stay unchanged.
+| Destination | Example language | Example time zone | What stays the same |
+|---|---|---|---|
+| Telegram | Deutsch | `Europe/Berlin` | Chat, selected server and commands such as `/status` |
+| Discord | English | `UTC` | Webhook and destination thread |
+| Email | Русский | `Europe/Moscow` | SMTP connection, sender and recipient |
+| HTTPS webhook | Deutsch | Original times (UTC or MSK) | JSON fields `source`, `ts` and `message`, timestamp and idempotency key on retry |
+
+Changing only email to English affects future emails. A queued Russian email keeps its original text, time and `Message-ID` on retry. **Recent deliveries** shows the stored text alongside the status in your panel language. Other recipients, subscriptions and the active incident stay unchanged.
 
 ## CLI, installer and API
 

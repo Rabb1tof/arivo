@@ -4,6 +4,16 @@
 
 [English](CHANGELOG.md) · [Русский](CHANGELOG.ru.md) · **Deutsch**
 
+## v0.20.0-rc.3
+
+- Die SSH-Seite vergleicht den aktiven Port, die OpenSSH-Einstellungen und die Fail2ban-Regel. Korrigieren Sie den Schutz einzeln oder zusammen mit dem SSH-Port. Bestätigen Sie den Test innerhalb von 3 Minuten mit einer neuen Anmeldung. Halten Sie den Notzugang offen und prüfen Sie die externe Firewall.
+- Arivo erkennt eine einzelne Dual-Stack-Konfiguration für ssh.socket und gemischte Schreibweisen von OpenSSH-Direktiven. Unbekannte Regeln bleiben schreibgeschützt. Beim Update von Arivo bleiben SSH und Fail2ban unverändert.
+- Benachrichtigungen nennen Server, Ereignis und nächsten Schritt. SSH-Meldungen enthalten die Anmeldemethode, sofern bekannt. Sprache und Zeitzone lassen sich pro Empfänger einstellen. Zeitpläne und Texte in der Warteschlange bleiben erhalten.
+- Das Traefik Dashboard öffnet sich auf einer eigenen Seite mit Ihrer Arivo-Sitzung. Eine eigene Domain auf dem Panel-Server führt nach der Anmeldung zurück zum Dashboard. Der Lesezugriff setzt die Proxy-Berechtigung für diesen Server voraus.
+- Der Browser speichert Ihre Anzeigesprache für die Anmeldung und weitere Tabs. Offene Formulare und die Einstellungen der Benachrichtigungen bleiben beim Sprachwechsel erhalten.
+- Kurzlebige systemd-Dienste lösen keine wiederholte Vollprüfung aller Unit-Dateien und Docker-Container mehr aus. Arivo verfolgt Änderungen und gleicht den Bestand regelmäßig vollständig ab.
+- Vorabversion zum Testen. Sichern Sie Konfiguration, Datenbank und Anwendungsdaten. Aktualisieren Sie zuerst das Panel, dann Agenten und Executor. Schließen Sie eine laufende SSH-Wiederherstellung vor dem Versionswechsel ab. Die Rückkehrbeschränkungen aus 0.20.0-rc.1 gelten weiterhin.
+
 ## v0.20.0-rc.2
 
 - Beim Abruf aktueller SSH-Ereignisse durchsucht Arivo nicht mehr bei jeder Abfrage alle Dienstnamen im Journal. Das reduziert regelmäßige CPU-Spitzen auf Servern mit umfangreichem Journal.

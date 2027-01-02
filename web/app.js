@@ -33,7 +33,12 @@ import {
   readWithin,
 } from './client.js';
 import { showLogin } from './auth.js';
-import { languageButton, languagePicker, startLanguages } from './language-picker.js';
+import {
+  languageButton,
+  languagePicker,
+  restoreLanguage,
+  startLanguages,
+} from './language-picker.js';
 import {
   currentLocale,
   availableLocales,
@@ -446,10 +451,14 @@ function pageDeadline() {
   return 60000;
 }
 
-// A Dashboard bookmark contains an explicit node ID and nothing else.
-// Keep it in memory only until sign-in completes.
-const dashboardNode = () => /^#traefik-dashboard\/([a-zA-Z0-9_-]{1,64})$/.exec(location.hash)?.[1];
-let requestedDashboard = dashboardNode();
+// Only these read-only links name a server explicitly. Retain the exact
+// destination in memory through sign-in, never a free-form return URL.
+const linkedNode = () =>
+  /^#(?:traefik-dashboard|security)\/([a-zA-Z0-9_-]{1,64})$/.exec(location.hash)?.[1] ||
+  /^#traefik-dashboard\/(local)\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.exec(
+    location.hash,
+  )?.[1];
+let requestedLink = linkedNode() && location.hash;
 
 function bindNodeTarget() {
   if (hasNodeTarget() && history.state?.arivoNode !== state.node)
@@ -463,7 +472,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   reset();
   if ($('#modal').open) close();
   // Going back can revisit an older history entry after a server change.
-  const wanted = dashboardNode();
+  const wanted = linkedNode();
   if (wanted && wanted !== state.node && state.nodes.some((n) => n.id === wanted))
     return openNode(wanted, location.hash);
   if (!wanted && history.state?.arivoNode && history.state.arivoNode !== state.node)
@@ -670,7 +679,7 @@ async function start(probePermissions = false) {
     if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
     state.settings = settings;
-    const target = dashboardNode();
+    const target = linkedNode();
     let active = nodes.find((n) => n.id === (target || state.node));
     if (!active) {
       // A stale task link must never open the same project on another server.
@@ -921,9 +930,7 @@ for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListene
 window.addEventListener('resize', hideTip);
 window.addEventListener('language-changed', hideTip);
 window.addEventListener('hashchange', () => {
-  // Opening a different Dashboard bookmark in the login tab changes only
-  // the fragment. Keep the latest explicit target through setSession().
-  if (!signedIn()) requestedDashboard = dashboardNode();
+  if (!signedIn()) requestedLink = linkedNode() && location.hash;
   if (location.hash.startsWith('#ssh-offer/')) {
     location.reload();
     return;
@@ -939,13 +946,12 @@ window.addEventListener('proxy-reconnecting', () =>
   paint('#view', html`<div class="card pad" role="status">${phrase('connection.panel')}</div>`),
 );
 window.addEventListener('signed-in', () => {
-  if (requestedDashboard && location.hash === '#overview')
-    history.replaceState(null, '', '#traefik-dashboard/' + requestedDashboard);
-  requestedDashboard = null;
+  if (requestedLink && location.hash === '#overview') history.replaceState(null, '', requestedLink);
+  requestedLink = null;
   start();
 });
 window.addEventListener('signed-out', () => {
-  requestedDashboard = null;
+  requestedLink = null;
   bootstrapped = false;
   reset();
   state.node = 'local';
@@ -1008,7 +1014,10 @@ async function boot() {
     );
     return;
   }
-  if (!openSshOffer()) showLogin();
+  if (!openSshOffer()) {
+    await restoreLanguage();
+    showLogin();
+  }
 }
 on('retry-boot', boot);
 boot();

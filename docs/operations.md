@@ -45,15 +45,25 @@ In Telegram, open **Servers** or send `/nodes`. The first lines show overall loa
 
 The panel and reports default to **6 hours**. Available periods are one hour, six hours, one day and one week. Under **Integrations**, set the daily chart period separately for Telegram and Discord. In Telegram you can change the viewing period below the chart while preserving the report setting.
 
-Arivo builds PNG charts from the selected node’s history using Moscow time. Weekly charts group readings into 10-minute intervals. For new servers, the scale adapts to available history. Missing readings leave gaps. Requesting the same chart again within a minute updates the caption. With too few readings or if the channel rejects an image, you receive a text report.
+Arivo builds PNG charts from the selected node’s history. Charts use the destination’s display time zone. Weekly charts group readings into 10-minute intervals. On new servers the scale adapts to the available history. Missing readings leave gaps. The offset under each tick in a selected time zone distinguishes repeated hours during clock changes.
+
+Server summaries can include a chart. Disk scans, cleanup previews and maintenance reports use text. If readings are stale, history is too short or the service rejects the picture, the report arrives without the picture or its legend.
 
 <a id="доставка-уведомлений"></a>
 
 ### Notification delivery
 
-Open **Integrations**, choose a destination and select **Message language**. Preview shows a draft without sending anything. A test delivery uses the saved destination and its language. A retry preserves the original queued text. [Example with four destinations](languages.md).
+Starting in 0.20.0-rc.3, each destination has a separate **Message language** and **Message time zone**. The settings apply to new messages and charts. Existing destinations keep **Original times (UTC or MSK)** after the upgrade. For example, SSH alerts use UTC and daily summaries use Moscow time. Changing the display zone leaves **Time · MSK** under **Integrations → Alerts** and each job’s schedule unchanged.
+
+1. Open **Integrations**, select the destination and open **Settings**. Choose a language and a zone such as `Europe/Moscow`. The preview shows the local time and UTC offset without sending anything.
+2. Save the settings and reopen the same destination to verify the choice. Other destinations keep their own settings. [Example with four destinations](languages.md).
+3. For an end-to-end check, use a test destination you control. **Send test** contacts the saved recipient after confirmation. Compare the time zone in the received message with the saved choice. Then check **Log → Deliveries**. Retrying a queued message preserves its original text, language and time.
 
 Each channel has its own queue. A slow webhook leaves other channels unaffected. Expand a delivery history entry to read its text and retry a failed delivery. If you add a recipient while a threshold is exceeded, that recipient gets a warning on the next confirmed high reading. Existing recipients get no duplicate.
+
+If a queue is full when a job or rule finishes, check the operation result and **Log → Events**. The log identifies the affected channels. A delivery warning leaves the action’s result intact. Check that result before deciding whether the action itself needs to run again.
+
+An availability alert identifies the monitored server, site and time. On recovery it shows the duration if measurements were continuous. The panel log retains the IDs of both the target and the observer. The external alert omits the observer’s identity.
 
 After restart, the panel resumes reading error and deployment history from the last processed event for each recipient and server, as long as that server retains the events. New subscriptions start from the current end of the journal. For remote servers, the panel identifies that point on the first successful read after subscription.
 
@@ -61,7 +71,7 @@ An Arivo update message names the server when known and shows the installed and 
 
 Software checks and update rules show up to eight offers, with important packages first. For an instance, distinguish a new tag from a changed image under the same tag. Open **Maintenance → Updates** for the full list. A catalog notice includes the revision and up to eight changed template IDs. Select **New catalog available** under **Projects → Templates** to review them.
 
-If the queue fills, the next check adds a notification for a still-available version only for missed recipients. If a scheduled check and overall update search find the same panel version or template catalog revision, each recipient sees one message. Agent and agent catalog notifications are tracked by server.
+If a queue fills during a version check, the next check queues a still-available update only for missed recipients. For a missed one-off rule report, check the log. When a scheduled check and a general scan find the same panel version or template catalog revision, each recipient sees one message. Arivo tracks agent and catalog notifications per server.
 
 If an instance image check fails, the panel waits for a successful check before retrying delivery. A replacement recipient never receives the previous recipient’s messages.
 

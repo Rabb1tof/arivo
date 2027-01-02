@@ -199,11 +199,123 @@ fn dashboard_alias_requires_confirmed_local_panel_and_never_redirects_to_a_prior
             .contains("traefik-dashboard")
     );
     params.dashboard = true;
-    let destination = "https://panel.example.org/#traefik-dashboard/local";
+    let rule_id = &alias.editor.as_ref().unwrap().id;
+    let destination = format!("https://panel.example.org/#traefik-dashboard/local/{rule_id}");
     panel_changed(&mut entries, Some(&panel.host));
     let live = render(&entries, &params)?;
-    assert!(live.rules.to_string().contains(destination));
+    let http = &live.rules["http"];
+    let redirect = format!("route-{rule_id}");
+    let service = format!("panel-{redirect}");
+    assert_eq!(
+        http["middlewares"][&redirect]["redirectRegex"]["replacement"],
+        destination
+    );
     assert!(!live.rules.to_string().contains("query"));
+    for entry in ["web", "secure"] {
+        let link = &http["routers"][router_name(&alias, entry, "")];
+        assert_eq!(link["entryPoints"], json!([entry]));
+        assert_eq!(link["middlewares"], json!([redirect]));
+        assert_eq!(link["service"], "noop@internal");
+        assert_eq!(link["priority"], 1);
+        assert_eq!(
+            link["rule"],
+            "Host(`dash.example.org`) && (Method(`GET`) || Method(`HEAD`))"
+        );
+    }
+    let endpoint = &http["services"][&service]["loadBalancer"];
+    assert_eq!(
+        endpoint["servers"],
+        json!([{"url":"http://127.0.0.1:8731"}])
+    );
+    assert_eq!(endpoint["passHostHeader"], true);
+    let bound = http["routers"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|router| router["service"] == service)
+        .collect::<Vec<_>>();
+    assert_eq!(bound.len(), 3);
+    for (method, path) in [
+        ("POST", "traefik-view"),
+        ("POST", "traefik-read"),
+        ("GET", "traefik-frame"),
+    ] {
+        let router = &http["routers"][format!("{service}-{path}")];
+        assert_eq!(router["entryPoints"], json!(["secure"]));
+        assert_eq!(router["priority"], 2);
+        assert!(router["tls"].is_object());
+        assert_eq!(
+            router["rule"],
+            format!("Host(`dash.example.org`) && Method(`{method}`) && Path(`/{path}`)")
+        );
+        let read = path == "traefik-read";
+        assert_eq!(
+            router["middlewares"],
+            if read {
+                json!(["authenticate", "cookies", "dashboard-read"])
+            } else {
+                json!(["dashboard-public"])
+            }
+        );
+        let middleware = if read {
+            "dashboard-read"
+        } else {
+            "dashboard-public"
+        };
+        let strip = &http["middlewares"][middleware]["headers"]["customRequestHeaders"];
+        for key in [
+            "Authorization",
+            "X-Arivo-Bridge",
+            "X-Arivo-Action",
+            "X-Arivo-Probe",
+        ] {
+            assert_eq!(strip[key], "");
+        }
+        assert_eq!(strip.get("Cookie"), (!read).then_some(json!("")).as_ref());
+        for key in ["Origin", "Sec-Fetch-Site", "X-Arivo-View"] {
+            assert!(strip.get(key).is_none());
+        }
+    }
+    for case in [
+        "missing",
+        "external",
+        "off",
+        "other",
+        "ipv6",
+        "api",
+        "bridge",
+        "paused",
+        "noncanonical",
+    ] {
+        let mut copy = entries.clone();
+        let route = copy.get_mut(&panel.host).unwrap();
+        match case {
+            "missing" => {
+                copy.remove(&panel.host);
+            }
+            "external" => route.external = true,
+            "off" => route.enabled = false,
+            "other" => route.target = "127.0.0.2:8731".into(),
+            "ipv6" => route.target = "[::1]:8731".into(),
+            "api" => route.target = format!("127.0.0.1:{API_PORT}"),
+            "bridge" => route.target = format!("127.0.0.1:{}", bridge::PORT),
+            "paused" => copy.get_mut(&alias.instance).unwrap().enabled = false,
+            _ => {
+                let mut changed = copy.remove(&alias.instance).unwrap();
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                changed.instance = format!("@node:{id}");
+                changed.editor.as_mut().unwrap().id = id;
+                copy.insert(changed.instance.clone(), changed);
+            }
+        }
+        let body = render(&copy, &params)?.rules.to_string();
+        assert!(
+            !body.contains("dash.example.org")
+                && !body.contains("traefik-read")
+                && !body.contains("traefik-dashboard/"),
+            "{case}"
+        );
+    }
     for next in [None, Some(&"new.example.org".into())] {
         let mut copy = entries.clone();
         panel_changed(&mut copy, next);
@@ -213,7 +325,7 @@ fn dashboard_alias_requires_confirmed_local_panel_and_never_redirects_to_a_prior
             !render(&copy, &params)?
                 .rules
                 .to_string()
-                .contains(destination)
+                .contains(&destination)
         );
     }
     entries
@@ -722,8 +834,315 @@ async fn bridge_rejects_spoofed_headers_and_keeps_app_cookie_values() -> Result<
     Ok(())
 }
 
+// Construct the exact redirect-only records written by rc.2, independently
+// of the new renderer. These fixtures contain only @panel and its Dashboard.
+fn legacy_dashboard(all: &Routes, current: &Value) -> Result<Value> {
+    let mut old = current.clone();
+    let http = &mut old["http"];
+    for route in all.values() {
+        let Some(editor) = route.editor.as_deref() else {
+            continue;
+        };
+        assert_eq!(editor.spec.kind, crate::node_routes::Kind::Dashboard);
+        let name = format!("route-{}", editor.id);
+        http["middlewares"][&name] = json!({"redirectRegex":{
+            "regex":"^https?://.*$","replacement":format!("https://{}/#traefik-dashboard/local",editor.panel)}});
+        for entry in ["web", "secure"] {
+            http["routers"][router_name(route, entry, "")]
+                .as_object_mut()
+                .unwrap()
+                .remove("priority");
+        }
+        for path in ["traefik-view", "traefik-frame", "traefik-read"] {
+            http["routers"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&format!("panel-{name}-{path}"));
+        }
+        http["services"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&format!("panel-{name}"));
+    }
+    for key in [
+        "authenticate",
+        "cookies",
+        "dashboard-public",
+        "dashboard-read",
+    ] {
+        http["middlewares"].as_object_mut().unwrap().remove(key);
+    }
+    advance_generation(&mut old)?;
+    Ok(old)
+}
+
+#[tokio::test]
+async fn dashboard_generation_preserves_other_records_and_requires_confirmed_publication()
+-> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut params = profile(root);
+    params.dashboard = true;
+    let token = root.join("bridge.token");
+    let file = root.join("routes.yml");
+    write_atomic(&token, &params.secret, 0o600)?;
+    let mut panel = route("panel.example.org", "127.0.0.1:8731");
+    panel.instance = "@panel".into();
+    let mut all = table(&[panel]);
+    for host in ["dash.example.org", "second.example.org"] {
+        let alias = example(Kind::Dashboard, host, "", 0, 0);
+        all.insert(alias.instance.clone(), alias);
+    }
+    let current = Config::render(&all, &Certificates::new(), &params)?.rules;
+    let mut legacy = legacy_dashboard(&all, &current)?;
+    legacy["http"]["middlewares"]["other"] = json!({"custom":"untouched"});
+    let before = serde_json::to_vec(&legacy)?;
+    let patch = |bytes: &[u8]| dashboard_patch(&all, bytes, &token, params.bridge);
+    let candidate = patch(&before)?.unwrap();
+    let upgraded: Value = serde_json::from_slice(&candidate)?;
+    assert_eq!(
+        upgraded["http"]["middlewares"]["other"],
+        legacy["http"]["middlewares"]["other"]
+    );
+    for host in ["dash.example.org", "second.example.org"] {
+        let route = all.values().find(|r| r.host == host).unwrap();
+        let name = format!("route-{}", route.editor.as_deref().unwrap().id);
+        assert_eq!(
+            upgraded["http"]["middlewares"][&name],
+            current["http"]["middlewares"][&name]
+        );
+        let read = format!("panel-{name}-traefik-read");
+        assert_eq!(
+            upgraded["http"]["routers"][&read],
+            current["http"]["routers"][&read]
+        );
+    }
+    assert!(patch(&candidate)?.is_none());
+    for altered in ["foreign", "missing", "target", "collision"] {
+        let mut bad = legacy.clone();
+        let alias = all.values().find(|r| r.editor.is_some()).unwrap();
+        let panel_id = router_name(&all["panel.example.org"], "secure", "");
+        let key = router_name(alias, "secure", "");
+        match altered {
+            "foreign" => bad["http"]["routers"][&key]["rule"] = json!("unmanaged"),
+            "missing" => {
+                bad["http"]["routers"].as_object_mut().unwrap().remove(&key);
+            }
+            "target" => {
+                bad["http"]["services"][panel_id]["loadBalancer"]["servers"][0]["url"] =
+                    json!("http://127.0.0.1:9090")
+            }
+            _ => bad["http"]["middlewares"]["dashboard-read"] = json!({"unexpected":true}),
+        }
+        assert!(patch(&serde_json::to_vec(&bad)?).is_err(), "{altered}");
+    }
+    write_atomic(&file, &before, 0o444)?;
+    let fail = async || {
+        ensure!(dashboard_file(&file)? == before, DASHBOARD_REFRESH);
+        Ok(())
+    };
+    assert!(
+        publish_dashboard(&file, &before, &candidate, fail)
+            .await
+            .is_err()
+    );
+    assert_eq!(dashboard_file(&file)?, before);
+    let edited = async || {
+        if dashboard_file(&file)? == candidate {
+            write_atomic(&file, b"admin", 0o444)?;
+            bail!(DASHBOARD_REFRESH);
+        }
+        Ok(())
+    };
+    assert!(
+        publish_dashboard(&file, &before, &candidate, edited)
+            .await
+            .is_err()
+    );
+    assert_eq!(dashboard_file(&file)?, b"admin");
+    assert!(
+        publish_dashboard(&file, &before, &candidate, async || Ok(()))
+            .await
+            .is_err()
+    );
+    assert_eq!(dashboard_file(&file)?, b"admin");
+    write_atomic(&file, &before, 0o444)?;
+    publish_dashboard(&file, &before, &candidate, async || Ok(())).await?;
+    assert_eq!(dashboard_file(&file)?, candidate);
+    Ok(())
+}
+
 // The black-box path needs the actual pinned executable, never systemd or root.
 // ARIVO_TEST_TRAEFIK=/absolute/path/to/traefik cargo test traefik_live -- --ignored
+#[tokio::test]
+#[ignore = "requires local Traefik 3.8.3"]
+async fn traefik_live_dashboard_alias() -> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let exe = std::env::var("ARIVO_TEST_TRAEFIK")?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::create_dir(dir.join("rules"))?;
+    fs::create_dir(dir.join("tls"))?;
+    let mut params = profile(dir);
+    params.preview = true;
+    params.dashboard = true;
+    params.bridge = start(bridge::router(params.secret.clone())).await?;
+    let echo = Router::new().fallback(|req: Request| async move {
+        let value = |field: &str| req.headers().get(field)
+            .and_then(|v| v.to_str().ok()).unwrap_or_default();
+        axum::Json(json!({
+            "method":req.method().as_str(),"path":req.uri().path(),"host":value("host"),
+            "forwarded":value("x-forwarded-host"),"scheme":value("x-forwarded-proto"),
+            "cookie":value("cookie"),"authorization":value("authorization"),
+            "bridge":value("x-arivo-bridge"),"action":value("x-arivo-action"),"probe":value("x-arivo-probe"),
+            "origin":value("origin"),"source":value("sec-fetch-site"),"view":value("x-arivo-view")
+        }))
+    });
+    let mut panel = route("panel.test", &start(echo).await?.to_string());
+    panel.instance = "@panel".into();
+    let mut alias = example(Kind::Dashboard, "dash.test", "", 0, 0);
+    alias.editor.as_mut().unwrap().panel.clone_from(&panel.host);
+    let destination = format!(
+        "https://panel.test/#traefik-dashboard/local/{}",
+        alias.editor.as_ref().unwrap().id
+    );
+    let mut all = table(&[panel]);
+    all.insert(alias.instance.clone(), alias);
+    let certs = tls(dir, &["panel.test", "dash.test"])?;
+    let config = Config::render(&all, &certs, &params)?;
+    let secure = config.address("secure")?;
+    let web = config.address("web")?;
+    config.assets(dir)?;
+    let startup = dir.join("traefik.yml");
+    let file = dir.join("rules/routes.yml");
+    let before = serde_json::to_vec(&legacy_dashboard(&all, &config.rules)?)?;
+    let token = dir.join("bridge.token");
+    write_atomic(&token, &params.secret, 0o600)?;
+    write_atomic(&startup, serde_json::to_vec(&config.startup)?, 0o600)?;
+    write_atomic(&file, &before, 0o444)?;
+    let mut process = program(&exe)
+        .arg(format!("--configFile={}", startup.display()))
+        .spawn()?;
+    let pid = process.id();
+    let check = async || {
+        let expected = serde_json::from_slice(&dashboard_file(&file)?)?;
+        wait_for(&expected, config.address("control")?, &params.probe).await
+    };
+    check().await?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .resolve("dash.test", secure)
+        .redirect(reqwest::redirect::Policy::none())
+        .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(
+            dir.join("cert.pem"),
+        )?)?)
+        .build()?;
+    let request = |encrypted: bool, method: Method, path: &str| {
+        let url = if encrypted {
+            format!("https://dash.test:{}{path}", secure.port())
+        } else {
+            format!("http://{web}{path}")
+        };
+        http.request(method, url)
+            .header("Host", "dash.test")
+            .header("Origin", "https://dash.test")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("X-Arivo-View", "viewer")
+            .header("Cookie", "arivo_ab=ignore; __Host-arivo-view-test=keep")
+            .header("Authorization", "discard")
+            .header("X-Arivo-Bridge", "discard")
+            .header("X-Arivo-Probe", "discard")
+            .header("X-Arivo-Action", "discard")
+    };
+    let old_destination = "https://panel.test/#traefik-dashboard/local";
+    let original = request(true, Method::GET, "/").send().await?;
+    assert_eq!(original.headers()["location"], old_destination);
+    assert_eq!(
+        request(true, Method::POST, "/traefik-read")
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    let next = dashboard_patch(&all, &before, &token, params.bridge)?.unwrap();
+    publish_dashboard(&file, &before, &next, &check).await?;
+    assert_eq!(pid, process.id());
+    for encrypted in [false, true] {
+        // Traefik preserves HEAD with a temporary method-preserving redirect.
+        for (method, path, status) in [
+            (Method::GET, "/", 302),
+            (Method::HEAD, "/traefik-frame", 307),
+            (Method::GET, "/api/rawdata?original=discard", 302),
+        ] {
+            let reply = request(encrypted, method, path).send().await?;
+            assert_eq!(reply.status(), status);
+            assert_eq!(reply.headers()["location"], destination);
+        }
+        for path in [
+            "/api/rawdata",
+            "/api/v1/auth/status",
+            "/traefik-frame",
+            "/traefik-read/other",
+            "/traefik-view/",
+        ] {
+            assert_eq!(
+                request(encrypted, Method::POST, path)
+                    .send()
+                    .await?
+                    .status(),
+                404
+            );
+        }
+    }
+    for path in ["/traefik-view", "/traefik-read"] {
+        assert_eq!(
+            request(false, Method::POST, path).send().await?.status(),
+            404
+        );
+    }
+    for (method, path) in [
+        (Method::GET, "/traefik-frame"),
+        (Method::POST, "/traefik-view"),
+        (Method::POST, "/traefik-read"),
+    ] {
+        let response = request(true, method.clone(), path).send().await?;
+        assert_eq!(response.status(), 200);
+        let cookie = if path == "/traefik-read" {
+            "__Host-arivo-view-test=keep"
+        } else {
+            ""
+        };
+        assert_eq!(
+            response.json::<Value>().await?,
+            json!({
+                "method":method.as_str(),"path":path,"host":"dash.test","cookie":cookie,
+                "forwarded":"dash.test","scheme":"https",
+                "authorization":"","bridge":"","action":"","probe":"",
+                "origin":"https://dash.test","source":"same-origin","view":"viewer"
+            })
+        );
+    }
+    // A previous-generation worker republishes the durable redirect-only
+    // table on rollback. Confirm the live provider dropped all hosted reads.
+    publish_dashboard(&file, &next, &before, &check).await?;
+    assert_eq!(
+        request(true, Method::GET, "/").send().await?.headers()["location"],
+        old_destination
+    );
+    assert_eq!(
+        request(true, Method::POST, "/traefik-read")
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert_eq!(pid, process.id());
+    process.kill().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local Traefik 3.8.3"]
 async fn traefik_live() -> Result<()> {

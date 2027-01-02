@@ -77,6 +77,13 @@ function nativeLanguage(id, tag = 'en') {
   >`;
 }
 function languageInput(id, channel) {
+  const zones = new Set([
+    'UTC',
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    'Europe/Moscow',
+    channel.timezone,
+    ...(Intl.supportedValuesOf?.('timeZone') || []),
+  ]);
   return html`<div class="col message-choice">
     <label class="field"
       >${phrase('language.message')}
@@ -88,13 +95,53 @@ function languageInput(id, channel) {
         ${availableLocales(id).map((l) => html`<option lang="${l.tag}" dir="${l.direction}" value="${l.tag}" ${l.tag === (channel.language || 'en') ? 'selected' : ''}>${l.nativeName}</option>`)}
       </select>
     </label>
+    ${select(
+      'message_timezone',
+      phrase('channel.zone'),
+      [
+        ['', phrase('channel.source_zone')],
+        ...[...zones].filter(Boolean).map((zone) => [zone, zone]),
+      ],
+      channel.timezone || '',
+      'message-language',
+    )}
+    <small>${phrase('channel.zone_scope')}</small>
     <div class="message-example">
       <small>${phrase('channel.unsaved')}</small>
       <div data-message-preview role="status" aria-live="polite"></div>
     </div>
   </div>`;
 }
-async function preview(target, id, tag) {
+function exampleTime(view, zone) {
+  const timeZone = zone || 'UTC';
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'longOffset',
+  });
+  const data = Object.fromEntries(
+    formatter.formatToParts(new Date()).map((p) => [p.type, p.value]),
+  );
+  const date = {
+    year: data.year,
+    month: data.month,
+    day: data.day,
+    clock: [data.hour, data.minute, data.second].join(':'),
+  };
+  if (timeZone === 'UTC') return formatMessage(view, 'server.ssh_watch.time', date);
+  return formatMessage(view, 'server.report.zoned', {
+    ...date,
+    zone,
+    offset: data.timeZoneName.replace(/^GMT/, '') || '+00:00',
+  });
+}
+async function preview(target, id, tag, zone) {
   const generation = session;
   const node = state.node;
   const request = {};
@@ -109,19 +156,38 @@ async function preview(target, id, tag) {
   try {
     const view = await prepareLanguage(tag, id);
     if (!current()) return;
+    const channel =
+      id === 'mail'
+        ? formatMessage(view, 'server.report.mail')
+        : id === 'webhook'
+          ? formatMessage(view, 'server.report.webhook')
+          : names[id];
+    const details = [
+      formatMessage(view, 'delivery.channel', { value: channel }),
+      formatMessage(view, 'delivery.when', { value: exampleTime(view, zone) }),
+      '',
+      formatMessage(view, 'delivery.check_hint'),
+    ].join('\n');
     paint(
       target,
-      html`<bdi lang="${view.tag}" dir="${view.direction}"
-        >${formatMessage(view, 'delivery.check')}</bdi
-      >`,
+      html`<span class="message-sample" lang="${view.tag}" dir="${view.direction}">
+        <b>${formatMessage(view, 'delivery.check')}</b>
+        <span data-message-details>${details}</span>
+      </span>`,
     );
   } catch {
     if (current()) paint(target, html`${phrase('channel.preview_failed')}`);
   }
 }
 const previews = new WeakMap();
-onChange('message-language', (tag, input) => {
-  void preview(input.form.querySelector('[data-message-preview]'), input.form.dataset.id, tag);
+onChange('message-language', (_, input) => {
+  const f = input.form;
+  void preview(
+    f.querySelector('[data-message-preview]'),
+    f.dataset.id,
+    f.elements.message_language.value,
+    f.elements.message_timezone.value,
+  );
 });
 
 export async function integrations(signal) {
@@ -142,7 +208,7 @@ export async function integrations(signal) {
                 </div>
                 ${status(enabled, phrase('channel.connected'), phrase('channel.disconnected'))}
               </div>
-              ${enabled ? html`<small class="break" data-message-language="${id}">${phrase('language.message')} · ${nativeLanguage(id, channels[id].language)}</small>` : ''}
+              ${enabled ? html`<small class="break" data-message-language="${id}">${phrase('language.message')} · ${nativeLanguage(id, channels[id].language)} · ${channels[id].timezone || phrase('channel.source_zone')}</small>` : ''}
               <div class="actions">
                 ${button('channel', enabled ? phrase('channel.configure') : phrase('channel.connect'), { id, symbol: enabled ? 'settings' : 'plus' })}
                 ${enabled ? button('test-channel', phrase('channel.test'), { id, symbol: 'check' }) : ''}
@@ -245,12 +311,14 @@ on('channel', (id) => {
     editor.querySelector('[data-message-preview]'),
     id,
     editor.elements.message_language.value,
+    editor.elements.message_timezone.value,
   );
 });
 
 function fields(f, channel) {
   const config = Object.fromEntries(new FormData(f));
   delete config.message_language;
+  delete config.message_timezone;
   config.enabled = true;
   config.port = Number(config.port || 0);
   if (channel === 'telegram') {
@@ -262,31 +330,34 @@ function fields(f, channel) {
   }
   return config;
 }
-onForm('channel', async ({ message_language: language }, f, channel) => {
-  const draft = drafts.get(f);
-  if (!draft || draft.session !== session || draft.node !== state.node) return;
-  const { original, baseline } = draft;
-  const values = fields(f, channel);
-  const changed = (key) => values[key] !== baseline[key];
-  const onlyLanguage =
-    original.enabled && original.language_revision && !Object.keys(values).some(changed);
-  const newTarget =
-    !original.enabled || ['address', 'secret', 'server', 'user', 'port'].some(changed);
-  if (onlyLanguage && language === original.language) {
-    close();
-    return;
-  }
-  const config = onlyLanguage
-    ? { language, ...revision(original) }
-    : { ...values, ...revision(original) };
-  // A temporarily unsupported preference can still be restored after an upgrade.
-  if (newTarget || language !== (original.language || 'en')) config.language = language;
-  await panel('channel-set', { channel, config });
-  if (f.isConnected && draft.session === session && draft.node === state.node) {
-    close();
-    refresh();
-  }
-});
+onForm(
+  'channel',
+  async ({ message_language: language, message_timezone: timezone }, f, channel) => {
+    const draft = drafts.get(f);
+    if (!draft || draft.session !== session || draft.node !== state.node) return;
+    const { original, baseline } = draft;
+    const values = fields(f, channel);
+    const changed = (key) => values[key] !== baseline[key];
+    const preferencesOnly =
+      original.enabled && original.language_revision && !Object.keys(values).some(changed);
+    const newTarget =
+      !original.enabled || ['address', 'secret', 'server', 'user', 'port'].some(changed);
+    const zoneChanged = timezone !== (original.timezone || '');
+    if (preferencesOnly && language === original.language && !zoneChanged) {
+      close();
+      return;
+    }
+    const config = preferencesOnly ? revision(original) : { ...values, ...revision(original) };
+    // A temporarily unsupported preference can still be restored after an upgrade.
+    if (newTarget || language !== (original.language || 'en')) config.language = language;
+    if (zoneChanged || (newTarget && timezone)) config.timezone = timezone;
+    await panel('channel-set', { channel, config });
+    if (f.isConnected && draft.session === session && draft.node === state.node) {
+      close();
+      refresh();
+    }
+  },
+);
 on('disconnect', (channel, button) => {
   const draft = drafts.get(button.closest('form'));
   if (!draft || draft.session !== session || draft.node !== state.node) return;
@@ -317,6 +388,7 @@ on('test-channel', (channel) => {
         ${names[channel]}${saved.address ? html` · <bdi>${saved.address}</bdi>` : ''}</span
       >
       <span>${phrase('language.message')} · ${nativeLanguage(channel, saved.language)}</span>
+      <span>${phrase('channel.zone')} · ${saved.timezone || phrase('channel.source_zone')}</span>
       <span data-message-preview role="status" aria-live="polite"></span>
     </span>`,
     phrase('channel.send'),
@@ -327,7 +399,7 @@ on('test-channel', (channel) => {
     },
     'primary',
   );
-  void preview($('#modal [data-message-preview]'), channel, saved.language || 'en');
+  void preview($('#modal [data-message-preview]'), channel, saved.language || 'en', saved.timezone);
 });
 export async function deliveries(signal) {
   const items = await panel('deliveries', {}, signal);

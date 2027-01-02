@@ -93,7 +93,9 @@ fn standard(ssh: &str, common: &str) -> Result<()> {
 
 pub(super) fn current(overlay: &Overlay, global: &str) -> Result<Pam> {
     let managed = suffix(&overlay.factors);
-    let using_pam = global.lines().any(|s| s == "usepam yes");
+    let using_pam = global
+        .lines()
+        .any(|s| super::directive(s, "usepam") == Some("yes"));
     if !using_pam {
         ensure!(
             managed.is_empty(),

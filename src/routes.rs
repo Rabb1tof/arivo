@@ -18,6 +18,9 @@ use std::{
 #[path = "firewall.rs"]
 pub(crate) mod firewall;
 pub(crate) const REFRESH: &str = "refresh-traefik-routes";
+// rc.2 checks only presence. Current discovery can distinguish a binary
+// change from an interrupted route edit, which requires full publication.
+const DASHBOARD_MARKER: &[u8] = b"dashboard";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Route {
@@ -1460,7 +1463,11 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     // Docker. Only commit if the route table and releases are still current.
     let recover = root.join(REFRESH);
     let interrupted = recover.try_exists()?;
-    if all != before || !updates.is_empty() || interrupted {
+    // The first rc.2 -> rc.3 switch runs the old updater. A matching
+    // redirect-only generation therefore needs discovery without a marker.
+    let migrate =
+        !interrupted && all == before && crate::traefik::dashboard_pending(root, &before)?;
+    if all != before || !updates.is_empty() || interrupted || migrate {
         let _lock = crate::runtime::lock(root)?;
         ensure!(
             list(root)? == before,
@@ -1474,18 +1481,119 @@ pub async fn refresh(root: &Path) -> Result<Value> {
                 crate::language::Msg("server.gateway.release_changed")
             );
         }
-        if all != before || interrupted {
+        // The flag observed before acquiring the lock may already have
+        // been cleared by another successful publication.
+        let marker = refresh_marker(root)?;
+        if all != before || marker.as_deref() == Some(b"1") {
+            if marker.as_deref() == Some(DASHBOARD_MARKER) {
+                ensure!(
+                    crate::traefik::running_verified().await?,
+                    crate::traefik::DASHBOARD_REFRESH
+                );
+            }
             apply(root, &all).await?;
             write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
-            if interrupted && recover.try_exists()? {
+            if marker.is_some() && refresh_marker(root)? == marker {
                 fs::remove_file(recover)?;
             }
+        } else if marker.as_deref() == Some(DASHBOARD_MARKER)
+            || migrate && crate::traefik::dashboard_pending(root, &before)?
+        {
+            mark_dashboard(root)?;
+            Box::pin(crate::traefik::refresh_dashboard(root, &before))
+                .await
+                .map_err(|error| crate::traefik::DASHBOARD_REFRESH.because(error))?;
+            ensure!(
+                list(root)? == before && refresh_marker(root)?.as_deref() == Some(DASHBOARD_MARKER),
+                crate::traefik::DASHBOARD_REFRESH
+            );
+            fs::remove_file(recover)?;
         }
         for item in updates {
             crate::runtime::save(root, &item)?;
         }
     }
     Ok(json!(runtimes))
+}
+
+pub(crate) fn refresh_marker(root: &Path) -> Result<Option<Vec<u8>>> {
+    let path = root.join(REFRESH);
+    if !path.try_exists()? && !path.is_symlink() {
+        return Ok(None);
+    }
+    let bytes = crate::runtime::read_limited(&path, 64)?;
+    ensure!(
+        bytes == b"1" || bytes == DASHBOARD_MARKER,
+        crate::traefik::DASHBOARD_REFRESH
+    );
+    Ok(Some(bytes))
+}
+
+fn mark_dashboard(root: &Path) -> Result<()> {
+    if refresh_marker(root)?.is_none() {
+        write_atomic(&root.join(REFRESH), DASHBOARD_MARKER, 0o600)?;
+    }
+    Ok(())
+}
+
+pub(crate) const DASHBOARD_ROLLBACK: crate::language::Msg =
+    crate::language::Msg("server.dashboard.rollback");
+
+fn dashboard_bindings(root: &Path) -> Result<Option<BTreeMap<String, Route>>> {
+    if crate::gateway::engine(root)? != crate::gateway::Engine::Traefik
+        || !crate::dashboard::enabled(root)?
+        || root.join("kept-apps").try_exists()?
+    {
+        return Ok(None);
+    }
+    let table = list(root)?;
+    Ok(table
+        .values()
+        .any(|r| crate::dashboard::Site::active(&table, r).is_some())
+        .then_some(table))
+}
+
+pub(crate) fn dashboard_rollback(root: &Path) -> Result<()> {
+    if dashboard_bindings(root)?.is_some() {
+        ensure!(
+            refresh_marker(root)?.is_none()
+                && crate::gateway::running(crate::gateway::Engine::Traefik),
+            DASHBOARD_ROLLBACK
+        );
+    }
+    Ok(())
+}
+
+// Called only under deployment.lock, before switching a panel binary.
+// The outgoing version may be the last one that understands the newer
+// provider. Leave the existing marker untouched if a route edit needs it.
+pub(crate) async fn dashboard_switch(root: &Path, legacy: bool) -> Result<()> {
+    prepare_dashboard_switch(root, legacy, async |table| {
+        if !crate::gateway::running(crate::gateway::Engine::Traefik)
+            || !crate::traefik::running_verified().await?
+        {
+            return Ok(false);
+        }
+        crate::traefik::dashboard_pending(root, table)?;
+        Ok(true)
+    })
+    .await
+}
+
+async fn prepare_dashboard_switch(
+    root: &Path,
+    legacy: bool,
+    check: impl AsyncFnOnce(&BTreeMap<String, Route>) -> Result<bool>,
+) -> Result<()> {
+    let Some(table) = dashboard_bindings(root)? else {
+        return Ok(());
+    };
+    let operative = refresh_marker(root)?.is_none() && check(&table).await?;
+    ensure!(!legacy || operative, DASHBOARD_ROLLBACK);
+    if operative {
+        mark_dashboard(root)?;
+    }
+    Ok(())
 }
 
 /// Only a managed .test route may reach the local Caddy listener. The client
@@ -1743,6 +1851,81 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_switch_preserves_pending_edits_and_reconciles_only_a_live_local_binding()
+    -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let marker = root.join(REFRESH);
+        let mut panel = example(Kind::Http, "panel.example.org", "/", 8731, 0);
+        panel.target = "127.0.0.1:8731".into();
+        panel.instance = "@panel".into();
+        panel.editor = None;
+        let alias = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+        let mut table = BTreeMap::from([
+            (panel.host.clone(), panel),
+            (alias.instance.clone(), alias.clone()),
+        ]);
+        let save = |table: &BTreeMap<String, Route>| {
+            write_atomic(&root.join("routes.json"), serde_json::to_vec(table)?, 0o600)
+        };
+        save(&table)?;
+        // A stored rule alone cannot activate Caddy, Traefik or a disabled Dashboard.
+        let never = async |_: &BTreeMap<String, Route>| panic!("must not inspect or start a proxy");
+        prepare_dashboard_switch(root, true, never).await?;
+        fs::write(root.join("gateway"), "traefik")?;
+        prepare_dashboard_switch(root, true, never).await?;
+        fs::write(root.join("traefik-dashboard"), "1")?;
+        for case in ["off", "external", "stale"] {
+            let mut changed = table.clone();
+            match case {
+                "off" => changed.get_mut(&alias.instance).unwrap().enabled = false,
+                "external" => changed.get_mut("panel.example.org").unwrap().external = true,
+                _ => {
+                    changed.remove("panel.example.org");
+                }
+            }
+            save(&changed)?;
+            prepare_dashboard_switch(root, true, never).await?;
+            assert!(!marker.exists());
+        }
+        save(&table)?;
+        let stopped = async |_: &BTreeMap<String, Route>| Ok(false);
+        prepare_dashboard_switch(root, false, stopped).await?;
+        let denied = prepare_dashboard_switch(root, true, stopped)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::problem::detail(&denied).key, DASHBOARD_ROLLBACK.0);
+        assert!(!marker.exists());
+        fs::write(&marker, b"1")?;
+        prepare_dashboard_switch(root, false, never).await?;
+        assert_eq!(fs::read(&marker)?, b"1");
+        assert!(dashboard_rollback(root).is_err());
+        fs::remove_file(&marker)?;
+        let running = async |_: &BTreeMap<String, Route>| Ok(true);
+        for rollback in [false, true] {
+            let hold = crate::runtime::lock(root)?;
+            prepare_dashboard_switch(root, rollback, running).await?;
+            assert_eq!(fs::read(&marker)?, DASHBOARD_MARKER);
+            assert!(refresh(root).await.is_err());
+            assert_eq!(fs::read(&marker)?, DASHBOARD_MARKER);
+            assert_eq!(list(root)?, table);
+            drop(hold);
+            fs::remove_file(&marker)?;
+        }
+        // A later withdrawal supersedes the request to reconcile this rule.
+        mark_dashboard(root)?;
+        table.remove(&alias.instance);
+        save(&table)?;
+        refresh(root).await?;
+        assert!(!marker.exists());
+        assert_eq!(list(root)?, table);
+        dashboard_switch(root, true).await?;
+        assert!(!marker.exists());
+        Ok(())
+    }
     #[test]
     fn public_network_diagnostic_for_missing_proxy_name() -> Result<()> {
         let home = tempfile::tempdir()?;

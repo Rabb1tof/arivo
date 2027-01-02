@@ -12,11 +12,15 @@
     ["web/dependency-branch.js", "candidate", "Arivo dependencies"]
   ],
   "Commands, paths and proxy configuration": [
-    ["src/api.rs", "candidate", "default-src 'none'; script-src 'nonce-{nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"],
-    ["src/api.rs", "display", "Traefik Dashboard"],
+    ["src/dashboard/session.rs", "candidate", "default-src 'none'; script-src 'nonce-{nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"],
+    ["src/dashboard/session.rs", "candidate", "base64url cookie"],
+    ["src/dashboard/session.rs", "display", "Traefik Dashboard", "Traefik Dashboard", "Traefik Dashboard"],
+    ["src/dashboard/session.rs", "display", "document.forms[0].submit()", "{script}\n{entry}\nhostedDashboard(\"{key}\",{labels});"],
+    ["web/traefik.html", "display", "Traefik Dashboard"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft list chain inet f2b-table f2b-chain | grep -q '@<addr_set>[ \\t]'"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft add element inet f2b-table <addr_set> \\{ <ip> \\}"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft delete element inet f2b-table <addr_set> \\{ <ip> \\}"],
+    ["src/ssh_protection_filter.rs", "candidate", "get sshd {key}"],
     ["web/access-rules.js", "candidate", "sudo arivo settings --show", "sudo arivo settings --enable"],
     ["web/account.js", "display", "sudo arivo setup-code --recover"],
     ["web/auth.js", "display", "sudo arivo setup-code --recover", "arivo setup-code"],
@@ -113,6 +117,7 @@
     ["src/requests.rs", "candidate", "Samsung Internet", "Яндекс Браузер"],
     ["src/ssh_protection.rs", "candidate", "Connection closed by", "Connection reset by", "Disconnected from"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "These IP addresses/networks are ignored:"],
+    ["src/ssh_protection_port.rs", "candidate", "Currently banned:", "File list:", "Journal matches:"],
     ["src/systemd.rs", "candidate", "µs"]
   ],
   "Generated commands, formats, protocol names and configuration": [
@@ -145,8 +150,6 @@
     ["src/ssh_config_mfa.rs", "candidate", "@include common-password", "auth [success=1 default=ignore] pam_unix.so nullok"],
     ["src/ssh_config_policy.rs", "candidate", "AuthenticationMethods any", "KbdInteractiveAuthentication no"],
     ["src/ssh_config_policy.rs", "candidate", "HostbasedAuthentication no", "GSSAPIAuthentication no", "Port {port}"],
-    ["src/ssh_terminal.rs", "candidate", "passwordauthentication yes", "authenticationmethods any", "authenticationmethods password"],
-    ["src/ssh_terminal.rs", "candidate", "permitemptypasswords no"],
     ["src/update.rs", "candidate", "Arivo agent installer", "Arivo signed releases"]
   ],
   "HTML attributes, styles and selectors": [

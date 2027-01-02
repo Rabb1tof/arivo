@@ -3,6 +3,7 @@
 use crate::{
     language::{Msg, Text},
     runtime,
+    ssh_protection::port_sync,
     util::{digest, text, write_atomic},
 };
 use anyhow::{Result, bail, ensure};
@@ -21,18 +22,24 @@ use policy::{Account, Binding, Effective, Factor, Overlay};
 pub(crate) use policy::{guard_group_reuse, guard_linux, rollback_compatible};
 #[path = "ssh_config_host.rs"]
 mod host;
-pub(crate) use host::openssh_version;
+pub(crate) use host::{openssh_version, trusted};
 #[path = "ssh_config_mfa.rs"]
 mod mfa;
 #[path = "ssh_config_port.rs"]
 mod port;
 #[path = "ssh_config_recovery.rs"]
 mod recovery;
+pub(crate) use recovery::{arm_protection, disarm_protection, finish_protection};
 #[cfg(test)]
 #[path = "ssh_config/tests.rs"]
 mod tests;
 #[cfg(test)]
 tokio::task_local! { static TEST_HOST:std::sync::Arc<tests::Fake>; }
+
+#[cfg(test)]
+pub(crate) fn test_listener() -> u16 {
+    TEST_HOST.with(|h| h.port())
+}
 
 // Companion labels are for display only. Do not include them in the
 // reviewed settings, session identity or rollback journal.
@@ -54,12 +61,39 @@ const PLAN_LIFE: i64 = 600;
 const WINDOW: i64 = 180;
 const DRIFT: crate::language::Msg = crate::language::Msg("server.ssh.config_drift");
 
+// OpenSSH 10.5 prints mixed-case keywords in sshd -T, including -T -C.
+// Only the keyword is case-insensitive. Paths, principals, key types and
+// the original bytes used in review fingerprints must remain untouched.
+pub(crate) fn directive<'a>(line: &'a str, expected: &str) -> Option<&'a str> {
+    let (name, value) = line.split_once(' ')?;
+    name.eq_ignore_ascii_case(expected).then_some(value)
+}
+
 pub(crate) fn guard(root: &Path) -> Result<()> {
     ensure!(
-        !root.join(PENDING).try_exists()?,
+        fs::symlink_metadata(root.join(PENDING))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         crate::language::Msg("server.ssh.pending")
     );
     Ok(())
+}
+
+// A standalone repair has no SSH ticket to approve. A coordinated rollback
+// is also no longer an approvable trial, even if its timer has time left.
+fn recovery_notice(root: &Path, pending: Option<&recovery::Trial>) -> Option<(&'static str, Msg)> {
+    if let Some(trial) = pending {
+        return trial.recovery_reason().map(|reason| ("combined", reason));
+    }
+    // recovery::pending has validated the marker before returning None.
+    root.join(PENDING)
+        .join("jail-only")
+        .try_exists()
+        .unwrap_or(false)
+        .then_some(("standalone", Msg("server.ssh_jail.sync_pending")))
+}
+
+pub(crate) fn protection_notice(root: &Path) -> Result<Option<(&'static str, Msg)>> {
+    Ok(recovery_notice(root, recovery::pending(root)?.as_ref()))
 }
 
 pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
@@ -68,7 +102,17 @@ pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()
         crate::language::Msg("server.ssh.recover_admin")
     );
     let _hold = runtime::lock_raw(root)?;
-    recovery::expire(root, ticket, boot).await
+    if port_sync::recover(root, ticket, boot).await? {
+        finish_protection(root).await;
+        return Ok(());
+    }
+    recovery::expire(root, ticket, boot).await?;
+    if boot {
+        // A crash before publishing a trial may leave only the temporary
+        // ordering against fail2ban.service, with no files to restore.
+        finish_protection(root).await;
+    }
+    Ok(())
 }
 
 struct Snapshot {
@@ -185,8 +229,16 @@ impl Snapshot {
             .collect::<Vec<_>>();
         let mut view = json!({"available":true,"editable":eligible,"can_draft":can_draft,"auth_controls":true,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,
             "settings":self.effective.settings,"users":users,"groups":self.groups,
-            "socket":self.service.socket,"port_source":self.service.port_reason.is_none().then(||self.origin.label()),"port_editable":self.service.port_reason.is_none(),
+            "socket":self.service.socket,"port_source":self.service.port_reason.is_none().then(||self.origin.label()),"port_editable":self.service.port_reason.is_none(),"port_sync_supported":true,
             "totp_available":self.pam.reason.is_none(),"mfa_setup":mfa::setup()});
+        if let Some(source) = self
+            .service
+            .activation
+            .as_ref()
+            .and_then(port::Socket::source)
+        {
+            view["socket_source"] = json!(source);
+        }
         explain(&mut view, "reason", reason.map(Msg::presentation).as_ref());
         explain(&mut view, "port_reason", self.service.port_reason.as_ref());
         explain(
@@ -312,7 +364,7 @@ async fn inspect_with(
     let pam = mfa::current(&overlay, &global)?;
     let security_keys = global
         .lines()
-        .find_map(|s| s.strip_prefix("pubkeyacceptedalgorithms "))
+        .find_map(|s| directive(s, "pubkeyacceptedalgorithms"))
         .is_some_and(|s| {
             [
                 "sk-ssh-ed25519@openssh.com",
@@ -403,6 +455,7 @@ struct PortUpdate {
     edit: Option<port::Edit>,
     control: String,
     socket: Option<port::Socket>,
+    protection: Option<port_sync::Change>,
     manual: bool,
     firewall: String,
 }
@@ -632,18 +685,39 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         } else {
             Msg("server.ssh_policy.ufw").into()
         });
-        if current.service.activation.is_some() {
+        if let Some(socket) = &current.service.activation {
+            if let Some(edit) = socket.edit(desired.settings.port)? {
+                warnings.push(Text {
+                    key: "server.ssh_socket.override",
+                    args: json!({"source":socket.source()}),
+                });
+                ensure!(
+                    host::read(&port::socket_path(&edit.name)?)? == edit.before,
+                    DRIFT
+                );
+            }
             warnings.push(Msg("server.ssh_policy.restart").into());
         }
-        warnings.push(Msg("server.ssh_policy.check_protection").into());
+        let protection = if data["sync_protection"] == true {
+            warnings.push(Msg("server.ssh_socket.protection").into());
+            Some(port_sync::prepare(current.effective.settings.port, desired.settings.port).await?)
+        } else {
+            warnings.push(Msg("server.ssh_policy.check_protection").into());
+            None
+        };
         Some(PortUpdate {
             edit,
             control: admin.stamp(),
             socket: current.service.activation.clone(),
+            protection,
             manual,
             firewall,
         })
     } else {
+        ensure!(
+            data.get("sync_protection").is_none(),
+            Msg("server.ssh_socket.invalid_sync")
+        );
         None
     };
     let next = host::Document {
@@ -667,7 +741,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     } else {
         None
     };
-    let fingerprint = digest(serde_json::to_vec(&(
+    let mut fingerprint = digest(serde_json::to_vec(&(
         &current.stamp,
         &next,
         &pam,
@@ -688,6 +762,9 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         primary.map(|u| (&u.fingerprints, u.uid)),
         sudo,
     ))?);
+    if let Some(change) = port.as_ref().and_then(|p| p.protection.as_ref()) {
+        fingerprint = digest(serde_json::to_vec(&(&fingerprint, change))?);
+    }
     let summary = summary(&changes);
     Ok(Draft {
         next,
@@ -712,7 +789,7 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
         .ok_or(crate::language::Msg("server.ssh.parameters"))?;
     let supported = match op {
         "ssh-config" => &[][..],
-        "ssh-config-plan" => &["verify_user", "changes"][..],
+        "ssh-config-plan" => &["verify_user", "changes", "sync_protection"][..],
         "ssh-config-apply" => &[
             "verify_user",
             "changes",
@@ -720,6 +797,7 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
             "confirm",
             "request_id",
             "verified_network",
+            "sync_protection",
         ][..],
         "ssh-mfa-plan" => &["user", "method", "verify_user"][..],
         "ssh-mfa-apply" => &[
@@ -738,6 +816,12 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
         fields.keys().all(|k| supported.contains(&k.as_str())),
         crate::language::Msg("server.ssh.no_secrets")
     );
+    if let Some(sync) = fields.get("sync_protection") {
+        ensure!(
+            sync == true && data["changes"]["port"].is_u64(),
+            Msg("server.ssh_socket.invalid_sync")
+        );
+    }
     if op.ends_with("-apply") || op.ends_with("-confirm") {
         ensure!(
             data["confirm"] == true,
@@ -749,13 +833,21 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
 
 async fn status(root: &Path, just_applied: Option<Snapshot>) -> Result<Value> {
     let pending = recovery::pending(root)?;
+    let recovering = recovery_notice(root, pending.as_ref());
     let mut observed = Value::Null;
     // The apply path just verified this same configuration under the
     // deployment lock. Do not spend the trial window inspecting it twice.
     // Every subsequent status or confirmation still gets a fresh snapshot.
     let snapshot = match just_applied {
         Some(verified) if pending.is_some() => Ok(verified),
-        _ => inspect_with(root, pending.is_none(), Some(&mut observed)).await,
+        _ => {
+            inspect_with(
+                root,
+                pending.is_none() && recovering.is_none(),
+                Some(&mut observed),
+            )
+            .await
+        }
     };
     let mut view = match &snapshot {
         Ok(state) => state.public(),
@@ -779,7 +871,23 @@ async fn status(root: &Path, just_applied: Option<Snapshot>) -> Result<Value> {
             view
         }
     };
-    view["pending"] = if let Some(active) = pending {
+    view["pending"] = if let Some((kind, reason)) = recovering {
+        view["protection_recovery"] = json!(true);
+        view["protection_recovery_kind"] = json!(kind);
+        for key in [
+            "editable",
+            "can_draft",
+            "port_editable",
+            "prepare_root",
+            "totp_available",
+        ] {
+            view[key] = json!(false);
+        }
+        for key in ["reason", "port_reason", "totp_reason"] {
+            explain(&mut view, key, Some(&reason.presentation()));
+        }
+        Value::Null
+    } else if let Some(active) = pending {
         view["editable"] = json!(false);
         active.public(root, snapshot.as_ref().ok())
     } else {

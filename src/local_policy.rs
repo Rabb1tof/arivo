@@ -349,6 +349,13 @@ impl Limits {
                 self.require(Network)
             }
             Task::SshTerminal(_) => self.require(SshTerminal),
+            Task::SshAccess { action, data } if crate::ssh_admin::port_sync(action, data) => {
+                if action.starts_with("ssh-config-") {
+                    self.require(SshAdmin)?;
+                }
+                self.require(SshProtection)?;
+                self.require(Firewall)
+            }
             Task::SshAccess { action, .. } => match action.as_str() {
                 "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-config-revert"
                 | "ssh-mfa-revert" => Ok(()),
@@ -423,6 +430,7 @@ impl Limits {
             | Task::ReadDeployment { .. }
             | Task::InstalledRecipe { .. }
             | Task::SystemUnits
+            | Task::SystemStates { .. }
             | Task::BootSources { .. }
             | Task::Routes
             | Task::HasCustomRoutes
@@ -1156,6 +1164,39 @@ mod tests {
     }
 
     #[test]
+    fn fail2ban_port_changes_require_every_relevant_local_grant() -> Result<()> {
+        let task = |op: &str, data: Value| Task::SshAccess {
+            action: op.into(),
+            data,
+        };
+        for mask in 0..8 {
+            let mut limits = Limits::observe();
+            for (index, grant) in [SshAdmin, SshProtection, Firewall].iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    limits.enabled.insert(*grant);
+                }
+            }
+            for phase in ["plan", "apply"] {
+                let config = format!("ssh-config-{phase}");
+                let protection = format!("ssh-protection-{phase}");
+                let allowed = |op, data| limits.gate(&task(op, data)).is_ok();
+                assert_eq!(allowed(&config, json!({})), mask & 1 != 0);
+                assert_eq!(
+                    allowed(&protection, json!({"action":"rule"})),
+                    mask & 2 != 0
+                );
+                assert_eq!(allowed(&config, json!({"sync_protection":true})), mask == 7);
+                assert_eq!(
+                    allowed(&protection, json!({"action":"sync-port"})),
+                    mask & 6 == 6
+                );
+            }
+            limits.gate(&task("ssh-config-revert", json!({})))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn executor_adds_a_local_limit_even_for_the_owner_and_automation() -> Result<()> {
         let observe = Limits::observe();
         let manual = Choice {
@@ -1175,6 +1216,7 @@ mod tests {
             Task::Inventory {
                 priority: Vec::new(),
             },
+            Task::SystemStates { apps: Vec::new() },
             Task::Packages {
                 action: "package-list".into(),
                 data: Value::Null,

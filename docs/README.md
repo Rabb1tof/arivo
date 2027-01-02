@@ -8,7 +8,7 @@
 
 [Home](../README.md) · [What’s new](../CHANGELOG.md) · [Roadmap](roadmap.md) · [Releases](https://github.com/Rabb1tof/arivo/releases)
 
-These guides cover **prerelease 0.20.0-rc.2**. [Check the upgrade steps and rollback limits](release-channels.md#upgrade-to-0200-rc2). To read the guides for your installed build, select the matching tag on GitHub. You can find the build number in **About**.
+These guides cover **prerelease 0.20.0-rc.3**. [Check the upgrade steps and rollback limits](release-channels.md#upgrade-to-0200-rc3). To read the guides for your installed build, select the matching tag on GitHub. You can find the build number in **About**.
 
 [Panel, notification and command languages](languages.md) · [Add a language](add-language.md)
 
@@ -65,7 +65,7 @@ These guides cover **prerelease 0.20.0-rc.2**. [Check the upgrade steps and roll
 
 ## For developers
 
-[Build](development.md) · [Test map](../tests/README.md) · [Proxy lab](proxy-testing.md) · [ACME test certificates](proxy-acme.md) · [Upgrade to 0.20.0-rc.2](release-channels.md#upgrade-to-0200-rc2) · [Upgrade to 0.19.0-rc.1](review-0.19-rc1.md) · [Upgrade to 0.18.1-rc.2](review-0.18.1-rc2.md) · [Upgrade to 0.18.1-rc.1](review-0.18.1.md) · [Upgrade to 0.18.0-rc.2](review-0.18-rc2.md) · [Checks for 0.18.0-rc.1](review-0.18.md) · [0.17 review](review-0.17.md) · [Roadmap by version](roadmap.md)
+[Build](development.md) · [Test map](../tests/README.md) · [Proxy lab](proxy-testing.md) · [ACME test certificates](proxy-acme.md) · [Upgrade to 0.20.0-rc.3](release-channels.md#upgrade-to-0200-rc3) · [Upgrade to 0.19.0-rc.1](review-0.19-rc1.md) · [Upgrade to 0.18.1-rc.2](review-0.18.1-rc2.md) · [Upgrade to 0.18.1-rc.1](review-0.18.1.md) · [Upgrade to 0.18.0-rc.2](review-0.18-rc2.md) · [Checks for 0.18.0-rc.1](review-0.18.md) · [0.17 review](review-0.17.md) · [Roadmap by version](roadmap.md)
 
 [Contribute](../CONTRIBUTING.md) · [Private security reporting](../SECURITY.md) · [Issues and reviews](agent-workflow.md) · [Interface writing](ux-writing.md) · [Safe operations](safe-operations.md) · [Testing and CI](testing-ci.md)
 

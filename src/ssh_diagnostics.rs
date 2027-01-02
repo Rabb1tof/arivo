@@ -48,8 +48,7 @@ impl Query {
 fn assess(query: &Query, raw: &str, shell: &str, password: &str) -> Value {
     let values = |key: &str| {
         raw.lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter_map(|(name, v)| (name == key).then_some(v))
+            .filter_map(|line| crate::ssh_config::directive(line, key))
             .flat_map(str::split_ascii_whitespace)
             .collect::<Vec<_>>()
     };

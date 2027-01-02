@@ -142,8 +142,7 @@ impl Policy {
         let timed_keys = version >= crate::ssh_config::UTC_EXPIRY;
         let get = |key: &str| {
             raw.lines()
-                .filter_map(|line| line.split_once(' '))
-                .find_map(|(name, v)| (name == key).then_some(v))
+                .find_map(|line| crate::ssh_config::directive(line, key))
                 .unwrap_or("")
         };
         let paths = get("authorizedkeysfile")
@@ -849,7 +848,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         None
     };
     if op.starts_with("ssh-protection") {
-        return crate::ssh_protection::executor(op, data).await;
+        return crate::ssh_protection::executor(root, op, data).await;
     }
     let raw = runtime::read_limited(Path::new("/etc/passwd"), 1024 * 1024)?;
     let list = users(std::str::from_utf8(&raw)?);
@@ -1046,6 +1045,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         let label = match field(&reply, "action") {
             "ban" => Msg("server.ssh_event.ban"),
             "unban" => Msg("server.ssh_event.unban"),
+            "sync-port" => Msg("server.ssh_event.sync_port"),
             _ => Msg("server.ssh_event.rule"),
         };
         node.db
@@ -1140,6 +1140,16 @@ mod tests {
             format!("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SOURCE}")
         );
         assert!(Policy::from_effective(&supported, Some(user), (10, 0)).managed);
+        let current =
+            format!("PubkeyAuthentication yes\nAuthorizedKeysFile .ssh/authorized_keys {SOURCE}");
+        let verified = Policy::from_effective(&current, Some(user), (10, 5));
+        assert!(verified.managed && verified.known_sources);
+        assert_eq!(verified.paths[1], SOURCE);
+        assert_eq!(verified.stamp, digest(&current));
+        assert!(
+            !Policy::from_effective(&current.replace("/etc/", "/ETC/"), Some(user), (10, 5))
+                .managed
+        );
         assert!(!Policy::from_effective(&supported, Some(user), (0, 0)).managed);
         assert!(
             !Policy::from_effective(

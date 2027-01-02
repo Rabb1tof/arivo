@@ -1292,6 +1292,18 @@ async fn prepare(
         .ok_or(Msg("server.receipt.language"))?;
         details["message_language"] = json!(tag);
     }
+    if op.name == "channel-set"
+        && let Some(value) = data["config"].get("timezone")
+    {
+        let zone = crate::notify::parse_zone(value)?;
+        if zone.is_empty() {
+            let default = Msg("server.delivery.default_zone");
+            details["message_timezone"] = json!(default.english());
+            summary_labels.set("message_timezone", default);
+        } else {
+            details["message_timezone"] = json!(zone);
+        }
+    }
     if op.name == "dependency-branch" {
         let query = crate::dependency_edit::review_query(&data)?;
         let review = node_call(s, node, "dependency-branch-plan", query).await?;

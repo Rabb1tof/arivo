@@ -128,6 +128,154 @@ fn dashboard_only_allows_the_pinned_webui_read_contract() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn executor_binds_the_dashboard_to_one_live_local_rule_before_and_after_each_read()
+-> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("gateway"), "traefik")?;
+    fs::write(root.join(FLAG), "1")?;
+    let panel = "panel.example.org";
+    let host = "dash.example.org";
+    let mut origin = example(Kind::Http, panel, "/", 8731, 0);
+    origin.editor = None;
+    origin.instance = "@panel".into();
+    origin.target = "127.0.0.1:8731".into();
+    let alias = example(Kind::Dashboard, host, "", 0, 0);
+    let id = alias.editor.as_ref().unwrap().id.clone();
+    let table = Table::from([
+        (panel.to_string(), origin),
+        (alias.instance.clone(), alias.clone()),
+    ]);
+    let save =
+        |all: &Table| write_atomic(&root.join("routes.json"), serde_json::to_vec(all)?, 0o600);
+    save(&table)?;
+    let lookup = json!({"resource":"site","panel":panel,"id":id});
+    let site = json!({"id":id,"panel":panel,"host":host});
+    let status = json!({"resource":"status","site":site});
+    let success = async |query: Query| {
+        Ok(match query {
+            Query::Status {} => json!({"dashboard":true}),
+            Query::Chunk { part } => json!({"part":part}),
+            Query::Api { path } => json!({"path":path}),
+            Query::Script {} => panic!("only bounded reads are permitted"),
+        })
+    };
+    assert_eq!(relay(root, &lookup, success).await?, json!({"host":host}));
+    assert_eq!(
+        relay(root, &status, success).await?,
+        json!({"dashboard":true})
+    );
+    let chunk = json!({"resource":"chunk","part":1,"site":site});
+    let api = json!({"resource":"api","path":"/api/version","site":site});
+    assert_eq!(
+        relay(root, &api, success).await?,
+        json!({"path":"/api/version"})
+    );
+    assert_eq!(relay(root, &chunk, success).await?, json!({"part":1}));
+    for marker in [b"1".as_slice(), b"dashboard"] {
+        fs::write(root.join(routes::REFRESH), marker)?;
+        let blocked = relay(root, &status, success).await.unwrap_err();
+        assert_eq!(crate::problem::detail(&blocked).key, REFRESHING.0);
+        let mut moved = status.clone();
+        moved["site"]["host"] = json!("another.example.org");
+        let denied = relay(root, &moved, success).await.unwrap_err();
+        assert_eq!(crate::problem::detail(&denied).key, DISABLED.0);
+        fs::remove_file(root.join(routes::REFRESH))?;
+    }
+    for private in [&lookup, &status, &api, &chunk] {
+        assert!(
+            read(private, |_| async {
+                panic!("a browser cannot supply executor metadata")
+            })
+            .await
+            .is_err()
+        );
+    }
+    let refused = async |data: &Value| {
+        assert!(
+            relay(root, data, async |_| panic!("unexpected Traefik read"))
+                .await
+                .is_err()
+        );
+    };
+    for (field, value) in [
+        ("host", json!(panel)),
+        ("host", json!("dash.example.org:443")),
+        ("panel", json!("old.example.org")),
+        ("id", json!(uuid::Uuid::new_v4())),
+        ("id", json!(id.replace('-', ""))),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = status.clone();
+        bad["site"][field] = value;
+        refused(&bad).await;
+    }
+    for bad in [
+        json!({"resource":"site","id":id,"panel":panel,"host":host}),
+        json!({"resource":"site","id":id,"panel":panel,"site":site}),
+        json!({"resource":"script","site":site}),
+        json!({"resource":"status","site":null}),
+        json!({"resource":"status","site":site,"headers":{}}),
+    ] {
+        refused(&bad).await;
+    }
+    for query in [&lookup, &status, &api, &chunk] {
+        for case in [
+            "deleted",
+            "disabled",
+            "moved",
+            "retired",
+            "external",
+            "port",
+            "stopped",
+            "credential",
+            "uncommitted",
+        ] {
+            let mut changed = table.clone();
+            let mut mark = None;
+            match case {
+                "deleted" => {
+                    changed.remove(&alias.instance);
+                }
+                "disabled" => changed.get_mut(&alias.instance).unwrap().enabled = false,
+                "moved" => {
+                    let r = changed.get_mut(&alias.instance).unwrap();
+                    r.host = "other.example.org".into();
+                    r.editor.as_mut().unwrap().spec.host.clone_from(&r.host);
+                }
+                "retired" => {
+                    changed.remove(panel);
+                }
+                "external" => changed.get_mut(panel).unwrap().external = true,
+                "port" => changed.get_mut(panel).unwrap().target = "127.0.0.1:9001".into(),
+                "stopped" => mark = Some(FLAG),
+                "credential" => mark = Some("kept-apps"),
+                _ => mark = Some(routes::REFRESH),
+            }
+            let reply = relay(root, query, async |_| {
+                if let Some(marker) = mark {
+                    fs::write(root.join(marker), "0")?;
+                }
+                save(&changed)?;
+                Ok(json!({"dashboard":true}))
+            })
+            .await;
+            assert!(reply.is_err(), "{case}");
+            if case != "port" && !(case == "moved" && query == &lookup) {
+                refused(query).await;
+            }
+            if let Some(marker) = mark {
+                fs::remove_file(root.join(marker))?;
+            }
+            fs::write(root.join(FLAG), "1")?;
+            save(&table)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn projected_resources_keep_status_without_internal_headers_or_addresses() -> Result<()> {
     let key = "private-secret";

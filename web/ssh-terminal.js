@@ -3,7 +3,7 @@ import { phrase, translated, setText, separateText, MessageError, errorText } fr
 // history, clipboard bridge, clickable OSC link handler or reconnect replay.
 import { $, html, dialog, button, on, select } from './components.js';
 import { call, go, requestId } from './client.js';
-import { current, open, secure, step, permitted, connection } from './ssh-screen.js';
+import { current, open, secure, step, permitted, connection, sshBusy } from './ssh-screen.js';
 
 let stylesheet;
 function styles() {
@@ -27,7 +27,8 @@ function allowed(ctx) {
   if (!secure()) return phrase('terminal.https');
   if (!permitted(ctx, 'ssh-terminal'))
     return phrase('terminal.enable', { command: 'sudo arivo settings --enable ssh-terminal' });
-  if (ctx.config?.pending) return phrase('terminal.pending');
+  if (sshBusy(ctx))
+    return (ctx.config?.protection_recovery && ctx.config.reason) || phrase('terminal.pending');
   return '';
 }
 on('ssh-terminal-picker', () => {
@@ -70,7 +71,7 @@ on('ssh-terminal-picker', () => {
 function terminalHelp(ctx, reason, failed = false) {
   const settings = ctx.config?.settings;
   const account = ctx.config?.users?.find((v) => v.name === ctx.user);
-  const canEdit = secure() && !ctx.config?.pending;
+  const canEdit = secure() && !sshBusy(ctx);
   const canPassword =
     canEdit &&
     ctx.info.terminal?.managed !== false &&
@@ -93,7 +94,7 @@ function terminalHelp(ctx, reason, failed = false) {
         ${canPassword && ctx.info.terminal?.password === false ? button('ssh-password', phrase('terminal.password'), { kind: 'primary' }) : ''}
         ${policy ? button('ssh-user-policy', phrase('terminal.password_auth')) : ''}
         ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', phrase('terminal.review'), { id: 'terminal' }) : ''}
-        ${ctx.info.terminal?.managed === false && permitted(ctx, 'linux-users') ? button('ssh-create-linux', phrase('terminal.create')) : ''}
+        ${canEdit && ctx.info.terminal?.managed === false && permitted(ctx, 'linux-users') ? button('ssh-create-linux', phrase('terminal.create')) : ''}
       </div>
       <b>${phrase('terminal.client')}</b>
       <small>${phrase('terminal.key')}</small>

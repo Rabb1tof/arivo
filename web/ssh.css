@@ -99,6 +99,18 @@
   grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
   gap: 16px;
 }
+.ssh-ports,
+.ssh-sync,
+[data-ssh-follow]:not([hidden]) {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ssh-sync {
+  border-inline-start: 3px solid var(--blue);
+  padding-inline-start: 12px;
+}
 .ssh-stats > div,
 .ssh-connect {
   display: grid;
@@ -209,6 +221,9 @@
   .ssh-stats {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 12px;
+  }
+  .ssh-stats > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
   #ssh-page .actions .btn {
     flex: 1 1 auto;

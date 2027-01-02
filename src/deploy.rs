@@ -863,11 +863,29 @@ impl Node {
     // restart or after a lost reply compare only fingerprints, then retrieve
     // changed manifests one at a time to stay within the broker packet limit.
     async fn sync_instances_locked(&self) -> Result<()> {
+        self.sync_instances_before(None).await
+    }
+
+    async fn sync_instances_before(&self, deadline: Option<tokio::time::Instant>) -> Result<()> {
         if !self.sync_instances.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Bound only the inventory IPC. DeploymentIndex also reconciles
+        // durable native-switch receipts under deployment.lock. Never replay
+        // a deploy on timeout or interrupt a database save in progress.
+        // The next sync starts at the index and skips verified manifests.
+        let read = async |task| -> Result<Value> {
+            if let Some(end) = deadline {
+                let timeout = || crate::problem::NoReply(Msg("server.broker.reply"));
+                ensure!(tokio::time::Instant::now() < end, timeout());
+                return tokio::time::timeout_at(end, self.broker.run(task))
+                    .await
+                    .map_err(|_| timeout())?;
+            }
+            self.broker.run(task).await
+        };
         let index: BTreeMap<String, Option<String>> =
-            serde_json::from_value(self.broker.run(Task::DeploymentIndex).await?)?;
+            serde_json::from_value(read(Task::DeploymentIndex).await?)?;
         let mut changed = 0;
         for (id, fingerprint) in index {
             let key = format!("instance:{id}");
@@ -883,12 +901,11 @@ impl Node {
                     continue;
                 }
                 let item: Deployment = serde_json::from_value(
-                    self.broker
-                        .run(Task::ReadDeployment {
-                            id: id.clone(),
-                            fingerprint: fingerprint.clone(),
-                        })
-                        .await?,
+                    read(Task::ReadDeployment {
+                        id: id.clone(),
+                        fingerprint: fingerprint.clone(),
+                    })
+                    .await?,
                 )?;
                 ensure!(
                     item.config.id() == id && item.fingerprint()? == fingerprint,
@@ -919,12 +936,12 @@ impl Node {
         Ok(())
     }
 
-    async fn sync_if_idle(&self) -> Result<()> {
+    async fn sync_if_idle(&self, deadline: Option<tokio::time::Instant>) -> Result<()> {
         if self.sync_instances.load(Ordering::Acquire)
             && let Ok(_sync) = self.background_sync.try_lock()
             && let Ok(_guard) = self.jobs.try_acquire()
         {
-            self.sync_instances_locked().await?;
+            self.sync_instances_before(deadline).await?;
         }
         Ok(())
     }
@@ -939,11 +956,25 @@ impl Node {
     }
 
     pub async fn deployments(&self) -> Result<Vec<Deployment>> {
-        self.sync_if_idle().await?;
+        self.sync_if_idle(None).await?;
+        self.db.list("instance:").await
+    }
+
+    pub(crate) async fn inventory_deployments(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<Deployment>> {
+        self.sync_if_idle(Some(deadline)).await?;
+        // A concurrent recovery or write can leave only part of the index
+        // visible. Do not infer unmanaged targets from that partial state.
+        ensure!(
+            !self.sync_instances.load(Ordering::Acquire),
+            crate::problem::Busy::Project
+        );
         self.db.list("instance:").await
     }
     pub async fn deployment(&self, id: &str) -> Result<Deployment> {
-        self.sync_if_idle().await?;
+        self.sync_if_idle(None).await?;
         self.db
             .load(&format!("instance:{id}"))
             .await?
@@ -1110,12 +1141,8 @@ impl Node {
             let mut list = self.deployments().await?;
             // The updater holds the executor lock during the first discovery.
             // An uninitialized inventory does not mean every service stopped.
-            if !list.is_empty()
-                && self.broker.enabled()
-                && (self.metrics.inventory_version.load(Ordering::Acquire) == 0
-                    || self.services.needs_refresh())
-            {
-                self.refresh_services().await?;
+            if !list.is_empty() && self.broker.enabled() {
+                self.refresh_if_needed().await?;
             }
             let services = self.services.all.read().await;
             let sources = self.services.sources.read().await;

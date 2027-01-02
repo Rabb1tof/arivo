@@ -1113,6 +1113,10 @@ export async function workload(signal) {
   };
 }
 export async function security(signal) {
+  // An expired or mistyped notification must not display another server's log.
+  const sshLink = location.hash.startsWith('#security/');
+  if (sshLink && (state.id !== state.node || location.hash !== '#security/' + state.node))
+    return { view: empty(phrase('ssh_ports.wrong_target')) };
   const [{ items, sources, ssh_unavailable }, info] = await Promise.all([
     call('security', {}, signal),
     call('security-summary', {}, signal).catch(() => null),
@@ -1178,6 +1182,7 @@ export async function security(signal) {
         <div id="security-list"></div>
       </section>`,
     mount() {
+      if (sshLink) $('#source-select').value = 'ssh';
       filterEvents();
       $('#source-select').onchange = filterEvents;
       const input = $('#event-query');

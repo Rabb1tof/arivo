@@ -4,10 +4,13 @@
 mod incidents;
 #[path = "notify_language.rs"]
 mod locales;
+pub(crate) use locales::parse_zone;
 #[path = "media.rs"]
 mod media;
 #[path = "messages.rs"]
 mod messages;
+pub(crate) use messages::DisplayClock;
+pub(crate) use messages::ReportKind;
 use messages::*;
 #[path = "telegram.rs"]
 mod telegram;
@@ -31,6 +34,21 @@ use tokio::sync::{Mutex, Notify};
 
 const IDS: [&str; 4] = ["telegram", "discord", "mail", "webhook"];
 const TOPICS: [&str; 5] = ["urgent", "load", "deploy", "summary", "updates"];
+
+pub(crate) struct SshPacket {
+    pub text: String,
+    pub events: u64,
+}
+
+fn channel_name(id: &str) -> Result<Text> {
+    Ok(match id {
+        "telegram" => Text::literal("Telegram"),
+        "mail" => Msg("server.report.mail").into(),
+        "webhook" => Msg("server.report.webhook").into(),
+        "discord" => Text::literal("Discord"),
+        _ => bail!(Msg("server.delivery.unknown")),
+    })
+}
 
 enum Delivery {
     Sent,
@@ -100,14 +118,22 @@ pub(crate) fn enqueue_update<'a>(
         return Ok(false);
     }
     let message = message.into();
-    let language = locales::destination(db, channel)?;
-    enqueue(db, channel, node, &message.render(language), false)?;
+    let (language, zone) = locales::preferences(db, channel)?;
+    enqueue(
+        db,
+        channel,
+        node,
+        &message.render(language, &DisplayClock::new(&zone), db, node),
+        false,
+    )?;
     locales::remember(
         db,
         db.last_insert_rowid(),
         channel,
         language,
+        &zone,
         message.event(),
+        None,
     )?;
     Ok(true)
 }
@@ -579,10 +605,10 @@ impl Notifications {
         key: String,
         period: Value,
         message: impl Into<Scheduled>,
-    ) -> Result<()> {
+    ) -> Result<Enqueued> {
         let message = message.into();
         let server = server.to_owned();
-        let routes = db
+        let result = db
             .finish_write(move |db| {
                 let tx = db.transaction()?;
                 let routes = live_routes(&tx, &server, topic)?;
@@ -595,14 +621,29 @@ impl Notifications {
                     &period,
                     message.content(),
                 )?;
+                // One-off jobs and rule firings will not have another
+                // sampling tick for this result. Record any missed routes
+                // atomically without rolling back successful deliveries.
+                if !result.full.is_empty() && result.first {
+                    Store::text_writer(
+                        "integration",
+                        Some((&server, "scheduler", "failed")),
+                        Text {
+                            key: "server.delivery.not_queued",
+                            args: json!({"server":server,
+                            "channels":result.full.join(", ")}),
+                        },
+                        Value::Null,
+                    )(&tx)?;
+                }
                 tx.commit()?;
-                Ok(result.queued)
+                Ok(result)
             })
             .await?;
-        for route in routes {
-            self.signal(&route);
+        for route in &result.queued {
+            self.signal(route);
         }
-        Ok(())
+        Ok(result)
     }
 
     // Never redirect a reviewed maintenance report to a recipient that
@@ -671,7 +712,12 @@ impl Notifications {
                 "summary",
                 &receipt,
                 &window,
-                Content::Lines(&lines),
+                Content::Report(&Report {
+                    kind: ReportKind::Care,
+                    at: now(),
+                    lines,
+                    local: String::new(),
+                }),
             )?;
             tx.commit()?;
             Ok(())
@@ -694,11 +740,14 @@ impl Notifications {
         node: &Value,
         period: i64,
         send: bool,
-    ) -> Result<()> {
+    ) -> Result<Enqueued> {
         let snapshot: crate::metrics::Snapshot =
             serde_json::from_value(node["snapshot"].clone())
                 .map_err(|e| crate::language::Msg("server.delivery.server").because(e))?;
-        let name = node["name"].as_str().unwrap_or(&snapshot.host.name);
+        let name = [field(node, "name"), &snapshot.host.name]
+            .into_iter()
+            .find(|name| !name.trim().is_empty())
+            .unwrap_or(server);
         let message = server_summary(&snapshot, name);
         db.record_text(
             "schedule",
@@ -707,7 +756,7 @@ impl Notifications {
         )
         .await?;
         if !send {
-            return Ok(());
+            return Ok(Enqueued::default());
         }
         self.scheduled(
             db,
@@ -715,7 +764,7 @@ impl Notifications {
             "summary",
             format!("summary:{server}"),
             json!(period),
-            message,
+            ReportKind::Summary.at(snapshot.ts, message),
         )
         .await
     }
@@ -770,7 +819,7 @@ impl Notifications {
                 let mut fields=data["config"].clone();
                 let edit=locales::Edit::extract(k,&mut fields)?;
                 if fields.as_object().is_some_and(|o|o.is_empty()) {
-                    return edit.language_only(db,k).await
+                    return edit.preferences_only(db,k).await
                 }
                 locale_edit=Some(edit);
                 let mut ch:Channel=serde_json::from_value(fields).map_err(|_|crate::language::Msg("server.delivery.settings"))?;
@@ -885,13 +934,7 @@ impl Notifications {
                 }
             }
         } else {
-            let name = match k {
-                "telegram" => Text::literal("Telegram"),
-                "mail" => Msg("server.report.mail").into(),
-                "webhook" => Msg("server.report.webhook").into(),
-                "discord" => Text::literal("Discord"),
-                _ => bail!(Msg("server.delivery.unknown")),
-            };
+            let name = channel_name(k)?;
             Text {
                 key: if cfg.channels.contains_key(k) {
                     "server.report.destination_saved"
@@ -1120,14 +1163,7 @@ impl Notifications {
                         .await
                 } else {
                     let picture = if key == "discord" && c.charts {
-                        media::report_picture(
-                            node,
-                            fleet,
-                            id,
-                            c.hours(),
-                            crate::language::resolve("discord", &wording.tag),
-                        )
-                        .await?
+                        media::report_picture(node, fleet, id, c.hours(), &wording).await?
                     } else {
                         None
                     };
@@ -1442,18 +1478,27 @@ async fn deliver_events(
             if let Some(mut cursor) = after {
                 // A page is newest first. Even if each row needs a separate
                 // message the oldest batch can fit into an empty queue.
-                let language = locales::destination(&tx, &channel)?;
+                let (language, zone) = locales::preferences(&tx, &channel)?;
+                let clock = DisplayClock::new(&zone);
                 for batch in events.rchunks(32) {
                     let mut messages = Vec::new();
                     let mut next = cursor;
-                    append_events(&mut messages, &name, batch, &mut next, language);
+                    append_events(&mut messages, &name, batch, &mut next, language, &clock);
                     messages.retain(|(kind, _, _)| *kind == topic);
                     if !messages.is_empty() && messages.len() > queue_capacity(&tx, &channel)? {
                         break;
                     }
                     for (_, message, event) in messages {
                         enqueue(&tx, &channel, &node, &message, false)?;
-                        locales::remember(&tx, tx.last_insert_rowid(), &channel, language, event)?;
+                        locales::remember(
+                            &tx,
+                            tx.last_insert_rowid(),
+                            &channel,
+                            language,
+                            &zone,
+                            event,
+                            None,
+                        )?;
                     }
                     cursor = next;
                 }
@@ -1488,6 +1533,7 @@ fn append_events(
     events: &[Value],
     cursor: &mut i64,
     language: Language,
+    clock: &DisplayClock,
 ) {
     // Deduplicate repeated entries by their original evidence within the
     // displayed minute. Translation must not merge two different events.
@@ -1513,21 +1559,34 @@ fn append_events(
             _ => continue,
         };
         let evidence = [
-            "kind", "target", "message", "reason", "login", "client", "ip",
+            "kind", "target", "outcome", "message", "reason", "login", "client", "ip",
         ]
         .map(|k| field(event, k));
         if !seen.insert((event["ts"].as_i64().map(|ts| ts.div_euclid(60)), evidence)) {
             continue;
         }
-        let key = if topic == "deploy" {
-            "delivery.deploy"
-        } else if field(event, "kind") == "security" {
-            "delivery.login"
-        } else {
-            "delivery.error"
+        let (key, step) = match field(event, "kind") {
+            "security" => ("delivery.login", "delivery.review_login"),
+            "project" => ("delivery.project", "delivery.review_project"),
+            "deploy" => ("delivery.deploy", "delivery.review_deploy"),
+            _ => ("delivery.error", "delivery.review_error"),
         };
         let title = language.format(key, &json!({"server":name}));
-        let line = format!("{title}\n\n{}", event_for(language, event));
+        let mut line = format!("{title}\n\n{}", event_for(language, event, clock));
+        if topic == "deploy" {
+            let outcome = match field(event, "outcome") {
+                "done" => Some("delivery.completed"),
+                "failed" => Some("delivery.failed"),
+                "unknown" => Some("delivery.uncertain"),
+                _ => None,
+            };
+            if let Some(key) = outcome {
+                line.push('\n');
+                line.push_str(&language.format(key, &json!({})));
+            }
+        }
+        line.push_str("\n\n");
+        line.push_str(&language.format(step, &json!({})));
         if let Some((_, body, source)) = messages.iter_mut().rev().find(|(t, _, _)| *t == topic)
             && body.encode_utf16().count() + 2 + line.encode_utf16().count() <= 1500
         {
@@ -1560,11 +1619,25 @@ pub(crate) fn live_routes(
         .collect())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Enqueued {
     pub(crate) queued: Vec<String>,
     pub(crate) full: Vec<String>,
     first: bool,
+}
+
+impl Enqueued {
+    // Delivery and job success are separate outcomes. No caller should
+    // repeat an operation just because one of its recipients was full.
+    pub(crate) fn annotate(&self, result: Text) -> Text {
+        if self.full.is_empty() {
+            return result;
+        }
+        Text {
+            key: "server.detail.also",
+            args: json!({"first":result,"second":Msg("server.delivery.report").presentation()}),
+        }
+    }
 }
 
 /// Keep the presentation arguments until the destination is known. Original
@@ -1573,6 +1646,7 @@ pub(crate) enum Scheduled {
     Original(String),
     Message(Text),
     Lines(Vec<Text>),
+    Report(Report),
 }
 impl From<String> for Scheduled {
     fn from(value: String) -> Self {
@@ -1595,6 +1669,7 @@ impl Scheduled {
             Self::Original(value) => Content::Original(value),
             Self::Message(value) => Content::Event(value, None),
             Self::Lines(lines) => Content::Lines(lines),
+            Self::Report(report) => Content::Report(report),
         }
     }
 }
@@ -1603,6 +1678,7 @@ pub(crate) enum Content<'a> {
     Original(&'a str),
     Event(&'a crate::language::Text, Option<i64>),
     Lines(&'a [crate::language::Text]),
+    Report(&'a Report),
     Localized(&'a dyn Fn(Language) -> String, Option<i64>),
 }
 
@@ -1617,11 +1693,18 @@ impl<'a> From<&'a Text> for Content<'a> {
     }
 }
 impl Content<'_> {
-    fn render(&self, language: Language) -> String {
+    fn render(
+        &self,
+        language: Language,
+        clock: &DisplayClock,
+        db: &rusqlite::Connection,
+        node: &str,
+    ) -> String {
         match self {
             Self::Original(value) => value.to_string(),
             Self::Event(text, _) => text.render(language),
             Self::Localized(render, _) => render(language),
+            Self::Report(report) => report.render(language, clock, db, node),
             Self::Lines(lines) => lines
                 .iter()
                 .map(|text| text.render(language))
@@ -1667,18 +1750,29 @@ pub(crate) fn enqueue_period<'a>(
             result.full.push(channel.clone());
             continue;
         }
-        let language = locales::destination(tx, channel)?;
-        let mut body = message.render(language);
-        let preview = topic == "summary"
-            && match channel.as_str() {
-                "telegram" => {
-                    crate::store::get::<Config>(tx, "channels")?
-                        .is_some_and(|cfg| cfg.channels.get(channel).is_some_and(|ch| ch.charts))
-                        && append_legend(&mut body, language, "/status")
-                }
-                "discord" => true,
-                _ => false,
-            };
+        let (language, zone) = locales::preferences(tx, channel)?;
+        let body = message.render(language, &DisplayClock::new(&zone), tx, server);
+        // The summary subscription also receives disk scans, cleanup plans
+        // and maintenance receipts. They describe no host chart.
+        let illustration = match &message {
+            Content::Report(report)
+                if topic == "summary"
+                    && matches!(report.kind, ReportKind::Summary)
+                    && report
+                        .lines
+                        .first()
+                        .is_some_and(|line| line.key == "server.report.status")
+                    && report.at > 0
+                    && report.at.abs_diff(now()) < 60
+                    && matches!(channel.as_str(), "telegram" | "discord")
+                    && crate::store::get::<Config>(tx, "channels")?.is_some_and(|cfg| {
+                        cfg.channels.get(channel).is_some_and(|ch| ch.charts)
+                    }) =>
+            {
+                Some(("/status", report.at))
+            }
+            _ => None,
+        };
         let delivery = if room {
             enqueue(tx, channel, server, &body, false)?;
             Some(tx.last_insert_rowid())
@@ -1686,13 +1780,25 @@ pub(crate) fn enqueue_period<'a>(
             incidents::defer_once(tx, channel, server, &body)?
         };
         if let Some(id) = delivery {
-            locales::remember(tx, id, channel, language, message.event())?;
-            if preview {
+            locales::remember(
+                tx,
+                id,
+                channel,
+                language,
+                &zone,
+                message.event(),
+                illustration,
+            )?;
+            if illustration.is_some() {
                 report_metadata(tx, id, channel, server, false)?;
             }
+            result.queued.push(channel.clone());
+        } else {
+            // The bounded urgent queue retained an overflow counter only.
+            // Keep the receipt so a retry never counts this event twice.
+            result.full.push(channel.clone());
         }
         crate::store::put(tx, &receipt, period)?;
-        result.queued.push(channel.clone());
     }
     if result.full.is_empty() && (!result.queued.is_empty() || !result.first) {
         crate::store::put(tx, key, period)?;
@@ -1707,8 +1813,9 @@ async fn queue_periodic(
     topic: &'static str,
     key: String,
     period: Value,
-    message: Text,
+    message: impl Into<Scheduled>,
 ) -> Result<()> {
+    let message = message.into();
     let Some(routes) = rules.routes.get(topic).filter(|r| !r.is_empty()).cloned() else {
         return Ok(());
     };
@@ -1723,10 +1830,20 @@ async fn queue_periodic(
                 topic,
                 &key,
                 &period,
-                Content::Event(&message, None),
+                message.content(),
             )?;
             tx.commit()?;
-            Ok((result.first && !result.queued.is_empty() && topic == "load").then_some(message))
+            Ok(
+                if result.first && !result.queued.is_empty() && topic == "load" {
+                    match message {
+                        Scheduled::Message(text) => Some(text),
+                        Scheduled::Report(report) => report.lines.into_iter().next(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                },
+            )
         })
         .await?;
     if let Some(message) = audit {
@@ -1767,9 +1884,9 @@ async fn traffic_alert(
         "load",
         key,
         json!(period),
-        Text { key:"server.report.traffic",args:json!({
-            "server":name,"used":(used as f64/1e7).round()/100.,"limit":limit,"time":clock_label(now())
-        })},
+        ReportKind::Traffic.at(utc.unix_timestamp(), Text { key:"server.report.traffic",args:json!({
+            "server":name,"used":(used as f64/1e7).round()/100.,"limit":limit,"time":clock_label(utc.unix_timestamp())
+        })}),
     )
     .await
 }
@@ -1880,7 +1997,7 @@ async fn evaluate_node(
                     args: json!({"server":name,"metric":metric.presentation(),"value":percent_text(values[i]),
                               "limit":percent_text(Some(f64::from(r.thresholds[i]))),"time":clock_label(s.ts)}),
                 };
-                incidents::load_transition(db, id, r, i, firing, message.clone()).await?;
+                incidents::load_transition(db, id, r, i, firing, message.clone(), s.ts).await?;
                 next.missing_recipient = false;
                 limits[i] = next;
                 if transition.is_some() {
@@ -1904,7 +2021,7 @@ async fn evaluate_node(
             "summary",
             format!("summary:{id}"),
             json!(current / 60),
-            server_summary(s, name),
+            ReportKind::Summary.at(s.ts, server_summary(s, name)),
         )
         .await?;
     }
@@ -2038,7 +2155,10 @@ mod tests {
             .await?;
         }
         n.drain(&node, &fleet, "webhook").await?;
-        assert_eq!(receive.try_recv()?["message"], "Maintenance plan\n{server}");
+        let report = receive.try_recv()?;
+        let body = field(&report, "message");
+        assert!(body.starts_with("Maintenance report\nTime  "));
+        assert!(body.ends_with(" UTC\n\nMaintenance plan\n{server}\n\nReview the completed and remaining steps under Maintenance → Jobs."));
         assert!(!n.drain(&node, &fleet, "discord").await?);
         assert!(receive.try_recv().is_err());
         cfg.channels.get_mut("webhook").unwrap().secret = format!("{base}/changed");

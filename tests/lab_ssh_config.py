@@ -69,6 +69,15 @@ else:
 '''
 
 
+def ssh_options():
+    # OpenSSH 10.5 changed the casing of names in -T. Preserve every value.
+    lines = []
+    for row in root("/usr/sbin/sshd", "-T").splitlines():
+        name, separator, value = row.partition(" ")
+        lines.append(name.lower() + separator + value)
+    return lines
+
+
 def guest_only():
     require_guest()
     if (not __debug__ or os.environ.get("ARIVO_LAB_VM") != "yes"
@@ -189,7 +198,7 @@ def login_failure(work, client):
                     print("SSH event",sorted({kind for term,kind in classes.items() if term in entry}),flush=True)
 
 
-def login(stack, work, user, port, otp=False, key_only_blocked=False, password_only=False):
+def login(stack, work, user, port, otp=False, key_only_blocked=False, password_only=False, *, ipv6=False):
     if password_only:
         assert not otp and not key_only_blocked
         (work/"stages").write_text("")
@@ -206,7 +215,7 @@ def login(stack, work, user, port, otp=False, key_only_blocked=False, password_o
               "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=15",
               "-o", "UserKnownHostsFile="+str(work/"known"), "-o", "PasswordAuthentication="+("yes" if password_only else "no"),
               "-o", "KbdInteractiveAuthentication="+("yes" if otp else "no"), "-o", "NumberOfPasswordPrompts=1",
-              "-i", str(work/user), "-p", str(port), user+"@127.0.0.1",
+              "-i", str(work/user), "-p", str(port), user+("@::1" if ipv6 else "@127.0.0.1"),
               "printf 'ready\\n'; read _"]
     env = dict(os.environ, SSH_ASKPASS=str(work/"prompt"), SSH_ASKPASS_REQUIRE="force",
                DISPLAY=":0", ARIVO_SSH_LAB_USER=user, LC_ALL="C")
@@ -435,7 +444,7 @@ def socket_only(active):
             if made_run:
                 root("mkdir","--mode=0755","/run/sshd")
             try:
-                ports=[row.split()[1] for row in root("/usr/sbin/sshd","-T").splitlines() if row.startswith("port ")]
+                ports=[row.split()[1] for row in ssh_options() if row.startswith("port ")]
             finally:
                 if made_run:
                     root("rmdir","/run/sshd")
@@ -484,7 +493,7 @@ def bootstrap_only(work, port):
                    for row in root("ip", "route").splitlines())
     assert all(row.split(":")[0].strip() == "lo"
                for row in Path("/proc/net/dev").read_text().splitlines()[2:])
-    config = root("/usr/sbin/sshd", "-T").splitlines()
+    config = ssh_options()
     assert "authenticationmethods any" in config
     assert any(line in ("permitrootlogin prohibit-password", "permitrootlogin without-password")
                for line in config), "Use a clean guest with key-only root login"
@@ -536,7 +545,7 @@ def bootstrap_only(work, port):
         rule.write_text("AuthenticationMethods publickey\n")
         new_file(cleanup, rule, Path("/etc/ssh/sshd_config.d/00-arivo-guest.conf"))
         root("/usr/sbin/sshd", "-t")
-        assert "authenticationmethods publickey" in root("/usr/sbin/sshd", "-T").splitlines()
+        assert "authenticationmethods publickey" in ssh_options()
         root("systemctl", "reload", "ssh.service")
         with https_panel() as panel:
             args = dict(verify_user="root", changes=dict(managed_keys=True))
@@ -552,7 +561,7 @@ def bootstrap_only(work, port):
                 panel.node("ssh-config-plan", dict(verify_user="root", changes={"password":True}),400)
                 started = time.monotonic()
                 trial(panel, dict(verify_user="root", changes=dict(password=True,key_only=False)))
-                tested = root("/usr/sbin/sshd", "-T").splitlines()
+                tested = ssh_options()
                 assert "passwordauthentication yes" in tested
                 assert "authenticationmethods any" in tested
                 assert "permitrootlogin yes" not in tested
@@ -563,7 +572,7 @@ def bootstrap_only(work, port):
                 assert time.monotonic()-started >= 179
                 assert before == fingerprint(MAIN) and pam == fingerprint(PAM)
                 assert fingerprint(str(target)) == fingerprint(work/"root.pub")
-                assert "authenticationmethods publickey" in root("/usr/sbin/sshd", "-T").splitlines()
+                assert "authenticationmethods publickey" in ssh_options()
                 outcome=json.loads(root("cat","/var/lib/arivo-executor/ssh-config-outcome.json"))
                 assert outcome["state"]=="expired" and outcome["service"]=="active"
                 login(cleanup,work,"root",port)
@@ -703,7 +712,7 @@ def login_methods_only(work,admin,port):
         wait_status(panel,lambda v:any(u["name"]==admin and u["password_verified"] for u in v["users"]))
         current=save(dict(publickey=False),True)
         assert current["settings"]["password"] and not current["root_admin"]
-        assert "pubkeyauthentication no" in root("/usr/sbin/sshd","-T").splitlines()
+        assert "pubkeyauthentication no" in ssh_options()
         panel.node("ssh-config-plan",request(password=False),400)
         current=save(dict(publickey=True),True)
         login(sessions,work,admin,port)
@@ -724,7 +733,7 @@ def main():
     assert not before_recovery, "Use a clean VM without a previous SSH recovery unit"
     root("systemctl","start","ssh.service")
     root("/usr/sbin/sshd","-t")
-    ports=[row.split()[1] for row in root("/usr/sbin/sshd","-T").splitlines() if row.startswith("port ")]
+    ports=[row.split()[1] for row in ssh_options() if row.startswith("port ")]
     assert len(ports)==1
     port=int(ports[0])
     admin,user="adm"+uuid.uuid4().hex[:8],"mfa"+uuid.uuid4().hex[:8]

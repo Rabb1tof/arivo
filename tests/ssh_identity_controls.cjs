@@ -245,6 +245,7 @@ module.exports = async function sshIdentityControls(browser) {
     });
     const profileChanges = changes.slice();
     assert.deepEqual(profileChanges, ['de', 'en', 'ru']);
+    const loginLanguage = await page.evaluate(() => localStorage.getItem('arivo-language'));
     await hits(true);
     await page.goto(url);
     await by('[data-form=ssh-public-key]').waitFor();
@@ -289,6 +290,11 @@ module.exports = async function sshIdentityControls(browser) {
       assert.equal(await pub.inputValue(), key);
       assert(await submit.isEnabled());
       assert.deepEqual(changes, profileChanges);
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('arivo-language')),
+        loginLanguage,
+      );
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-entry-language')), null);
       assert.deepEqual(
         claims.map((c) => c.action),
         ['inspect'],

@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 
 fn values<'a>(raw: &'a str, name: &str) -> Vec<&'a str> {
     raw.lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(k, _)| *k == name)
-        .flat_map(|(_, value)| value.split_ascii_whitespace())
+        .filter_map(|line| crate::ssh_config::directive(line, name))
+        .flat_map(str::split_ascii_whitespace)
         .collect()
 }
 
@@ -192,6 +191,11 @@ mod tests {
         let expected = "user=anna,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=2322";
         assert_eq!(criteria("port 2322", user)?, expected);
         assert_eq!(criteria("port 2322", None)?, "lport=2322");
+        assert_eq!(
+            criteria("Port 22\nListenAddress [::]:2322", user)?,
+            expected
+        );
+        assert!(criteria("port 22\nPort 2222", user).is_err());
         assert_eq!(
             criteria(
                 "port 22\nlistenaddress 127.0.0.1:2322\nlistenaddress [::]:2322",

@@ -270,7 +270,7 @@ fn known(key: &str) -> Option<Text> {
             "namespace" => "server.review_field.namespace",
             "keep" => "server.review_field.keep",
             "cron" => "server.review_field.cron",
-            "zone" => "server.review_field.zone",
+            "zone" | "message_timezone" => "server.review_field.zone",
             "host" => "server.review_field.host",
             "mode" => "server.review_field.mode",
             "engine" => "server.review_field.engine",

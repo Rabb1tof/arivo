@@ -635,6 +635,13 @@ fn compatible(dir: &Path, verify: bool) -> Result<String> {
 
 // Both status and the final check under deployment.lock must agree on
 // the files that remain in place when only the executable is replaced.
+fn legacy_dashboard(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| {
+        v.cmp_precedence(&semver::Version::parse("0.20.0-rc.3").unwrap())
+            .is_lt()
+    })
+}
+
 fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate::language::Msg> {
     let guard = crate::local_policy::rollback_guard(version)
         .map_err(|_| crate::local_policy::ROLLBACK_PERMISSIONS)?;
@@ -680,6 +687,9 @@ fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate
                 return Err(unsupported);
             }
         }
+    }
+    if legacy_dashboard(version) {
+        crate::routes::dashboard_rollback(root).map_err(|_| crate::routes::DASHBOARD_ROLLBACK)?;
     }
     Ok(guard)
 }
@@ -977,12 +987,15 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         .tempdir_in(root)?;
     let previous = root.join("previous");
     let mut permission_guard = None;
+    let mut redirect_only = false;
     let new = if op == Op::Rollback {
         ensure!(
             previous.join("arivo").is_file(),
             crate::language::Msg("server.installer.saved")
         );
-        permission_guard = check_target(&previous, expected)?.1;
+        let (target, guard) = check_target(&previous, expected)?;
+        permission_guard = guard;
+        redirect_only = legacy_dashboard(&target);
         None
     } else {
         let mut src = Channel::load()?;
@@ -1027,6 +1040,9 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     let saved = tmp.path().join("before");
     let svc = service()?;
     let docker = svc == "arivo.service" && crate::install::installed_mode()? == "docker";
+    if svc == "arivo.service" {
+        crate::routes::dashboard_switch(root, redirect_only).await?;
+    }
     report(
         root,
         id,
@@ -1168,6 +1184,15 @@ fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_dashboard_redirects_need_provider_reconciliation() {
+        for version in ["0.20.0-rc.1", "0.20.0-rc.2", "0.20.0-rc.2+lab"] {
+            assert!(legacy_dashboard(version));
+        }
+        for version in ["0.20.0-rc.3", "0.20.0-rc.3+lab", "0.20.0", "0.21.0-rc.1"] {
+            assert!(!legacy_dashboard(version));
+        }
+    }
     use ed25519_dalek::{Signer, SigningKey};
     #[test]
     fn release_signature_covers_version_arch_size_and_digest() {

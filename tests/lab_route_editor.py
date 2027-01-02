@@ -250,10 +250,28 @@ def exercise_editor(panel, gateway, app):
         alias = "dashboard.proxy.test"
         link = draft("", 0, "", host=alias, kind="dashboard", priority=0)
         alias_id = save(panel, link)
+        assert str(uuid.UUID(alias_id)) == alias_id
+        destination = f"https://{PANEL}/#traefik-dashboard/local/{alias_id}"
+        (bound,) = [row for row in info(panel)["rules"] if row["id"] == alias_id]
+        assert bound["reachable"] and bound["destination"] == destination
         for listener in (None, 19080):
-            headers, _ = gateway.request(alias, "/ignored?original=discard", 302, port=listener)
-            assert headers["Location"] == f"https://{PANEL}/#traefik-dashboard/local"
-        gateway.request(alias, "/ignored", 404, method="POST", body="test")
+            for path, method, status in [
+                ("/", "GET", 302), ("/ignored?original=discard", "HEAD", 307), ("/api/rawdata", "GET", 302),
+            ]:
+                headers, _ = gateway.request(alias, path, status, method=method, port=listener)
+                assert headers["Location"] == destination
+            for path in ("/ignored", "/api/v1/auth/status", "/api/rawdata", "/traefik-frame", "/traefik-read/sub"):
+                gateway.request(alias, path, 404, method="POST", body="test", port=listener)
+            for path in ("/traefik-read", "/traefik-view"):
+                gateway.request(
+                    alias, path, 403 if listener is None else 404, method="POST", port=listener,
+                    body="{}", headers={"Origin": f"https://{alias}", "Content-Type": "application/json"},
+                )
+        gateway.request(alias, "/traefik-frame", 403)
+        panel.node("traefik-dashboard", {"resource": "site", "id": alias_id, "panel": PANEL}, expected=400)
+        panel.node("traefik-dashboard", {"resource": "status", "site": {
+            "id": alias_id, "panel": PANEL, "host": alias,
+        }}, expected=400)
         toggle(panel, False)
         panel.node("traefik-dashboard", {"resource": "api", "path": "/api/http/routers"}, expected=400)
         gateway.detached(alias, b"traefik-dashboard")

@@ -805,10 +805,11 @@ async fn one(
             })
         }
         "summary" => {
-            s.notify
+            let delivery = s
+                .notify
                 .summary_now(&s.node.db, id, &node, minute, j.notify)
                 .await?;
-            Ok(Msg("server.scheduled_run.summary").into())
+            Ok(delivery.annotate(Msg("server.scheduled_run.summary").into()))
         }
         "disks" => {
             let v = command(s, id, "disk-scan", json!({})).await?;
@@ -839,16 +840,18 @@ async fn one(
                 };
             }
             if j.notify {
-                s.notify
+                let delivery = s
+                    .notify
                     .scheduled(
                         &s.node.db,
                         id,
                         "summary",
                         format!("disks:{id}"),
                         json!(minute),
-                        message.clone(),
+                        crate::notify::ReportKind::Disks.task(&s.node, vec![message.clone()]),
                     )
                     .await?;
+                message = delivery.annotate(message);
             }
             Ok(message)
         }
@@ -870,16 +873,18 @@ async fn one(
                 }
             }
             if j.notify {
-                s.notify
+                let delivery = s
+                    .notify
                     .scheduled(
                         &s.node.db,
                         id,
                         "summary",
                         format!("report:{id}"),
                         json!(minute),
-                        result.clone(),
+                        crate::notify::ReportKind::Cleanup.task(&s.node, vec![result.clone()]),
                     )
                     .await?;
+                result = delivery.annotate(result);
             }
             Ok(result)
         }
@@ -1051,7 +1056,7 @@ async fn finish(
                     "urgent",
                     format!("backup-failed:{}", j.id),
                     json!(run),
-                    warning,
+                    crate::notify::ReportKind::Backup.task(&s.node, vec![warning]),
                 )
                 .await
             {
@@ -1084,10 +1089,13 @@ async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &Text) ->
                 "urgent",
                 format!("backup-skipped:{}", job.id),
                 json!(slot),
-                Text {
-                    key: "server.scheduled_run.skipped",
-                    args: json!({"instance":job.instance,"node":node,"message":reason}),
-                },
+                crate::notify::ReportKind::Backup.task(
+                    &s.node,
+                    vec![Text {
+                        key: "server.scheduled_run.skipped",
+                        args: json!({"instance":job.instance,"node":node,"message":reason}),
+                    }],
+                ),
             )
             .await?;
     }

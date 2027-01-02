@@ -27,6 +27,7 @@ async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixLi
         notify: Default::default(),
         connections: Arc::new(Semaphore::new(1)),
         assets: Default::default(),
+        dashboards: Default::default(),
         streams: Arc::new(Semaphore::new(1)),
         transition: tokio::sync::watch::channel(None).0,
         control: Default::default(),

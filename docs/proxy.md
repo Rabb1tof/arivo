@@ -198,11 +198,15 @@ Check the site and certificate in a browser and connect a real client using the 
 
 At first interactive installation with Traefik, press Enter to leave the Dashboard off. The choice is saved per server across upgrades. The owner can change it later under **Network → Proxy**. A running Traefik restarts and connections may drop. An idle proxy waits for a route.
 
-Select **Open Traefik Dashboard** for active routers, services, middleware and configuration errors. This is a filtered, read-only view. Arivo checks the session and selected server on every request. The control port stays private. API keys and MCP cannot open the Dashboard.
+Select **Open Traefik Dashboard**. The official interface opens on a separate page, without the Arivo navigation. You can inspect active routers, services, middleware and configuration errors. The interface runs in an isolated frame with filtered, read-only data. Arivo checks the session and access to the selected server on every request. The control port stays private. API keys and MCP cannot open the Dashboard.
 
-With a verified public panel domain, copy the direct link, for example `https://panel.example.org/#traefik-dashboard/local`. For a remote server use its own link with the agent ID. Use an authorized Arivo session or sign in when prompted. Signing out ends access.
+With a verified public panel domain, copy the direct link, for example `https://panel.example.org/traefik.html#local`. For a remote server use its own link with the agent ID. Existing bookmarks such as `https://panel.example.org/#traefik-dashboard/local` still work. The current tab can use its existing session. A new tab without a session takes you to Arivo sign-in and returns you to the requested server.
 
-Only on the panel server with managed Traefik can the owner choose **Add Dashboard domain**. Confirm an unused name pointing to that server. This redirects to the fixed panel link, discarding the incoming path and query. Changing or removing the primary panel domain disables this redirect. Review the new verified destination before enabling it again. Switching off the Dashboard closes its API and suspends the redirect. Saved routes remain editable.
+To use a dedicated name such as `https://dashboard.example.org/`, the owner selects **Add Dashboard domain** on the panel server with managed Traefik. Confirm an unused name you control that points to this server. Opening it drops the incoming path and query, checks access on the verified primary panel domain and returns you to the dedicated name. Sign in only at the panel address. The browser exchanges a one-time approval without putting credentials in a link. The dedicated page needs cookies and checks its parent session. After 30 minutes reopen the link to renew access.
+
+Signing out or losing proxy permission ends access. Changing or removing the primary panel domain disables the binding. Check the new verified address before enabling it again. Switching off Dashboard closes its API and suspends the domain. Saved routes remain editable.
+
+After upgrading from a redirect-only version, open **Network → Proxy** and refresh the routes. Arivo can update a recognized active binding without restarting Traefik. If the warning persists, verify the primary domain and the saved Dashboard address. The owner can disable and re-enable that domain rule after reviewing the change. Keep using the panel link until the dedicated address works. Before rolling back, check `sudo arivo update status`. Resolve pending route changes first. If you have stopped Traefik, review the active Dashboard rule before choosing an older version.
 
 <a id="проверка-и-восстановление-маршрутов"></a>
 

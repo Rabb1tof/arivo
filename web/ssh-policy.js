@@ -27,6 +27,7 @@ import {
 } from './components.js';
 import { call, mutate, refresh, go } from './client.js';
 import { accessIssue, accessNote, accessNode } from './server-access.js';
+import { followPort, protectionChange } from './ssh-ports.js';
 let continueKey;
 import {
   active,
@@ -117,6 +118,7 @@ function pending(ctx, p) {
       <b class="gold" data-timer>${countdown(p.seconds_left)}</b>
     </div>
     <p class="break">${p.summary}</p>
+    ${p.protection ? html`${protectionChange(p.protection)}<small>${phrase('ssh_ports.rollback')}</small>` : ''}
     <p>${phrase(p.verify_password ? 'sshd.proof_password' : 'sshd.proof_key')}</p>
     ${connection(ctx, p.verify_user)}
     ${mfa ? html`<p>${phrase('sshd.proof_mfa', { user: p.user })}</p>` : ''}
@@ -187,7 +189,6 @@ export function policyCard(ctx) {
       !ctx.user
         ? html`<div class="ssh-stats">
             ${[
-              [phrase('channel.port'), s.port],
               [
                 phrase('sshd.key'),
                 s.publickey === false ? phrase('sshd.forbidden') : phrase('access.granted'),
@@ -218,11 +219,6 @@ export function policyCard(ctx) {
     ${!secure() ? html`<small class="warn">${phrase('sshd.https')}</small>` : ''}
     ${s.publickey === false ? html`<small>${phrase('sshd.keys_off')}</small>` : c.timed_keys === false ? html`<small>${phrase('sshd.timed_keys')}</small>` : !s.managed_keys ? html`<p>${phrase('sshd.key_source')}</p>` : ''}
     ${!c.editable ? html`<small>${c.reason || notice}</small>` : ''}
-    <div class="actions">
-      ${s.publickey !== false && c.timed_keys !== false && !s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', phrase('sshd.prepare'), 'terminal', 'prepare') : ''}
-      ${canDraft || c.can_draft === false ? button('ssh-policy', phrase('sshd.configure'), { disabled: !canDraft }) : ''}
-      ${button('ssh-reload', phrase('sshd.check_config'), { symbol: 'rotate', title: phrase('sshd.reload') })}
-    </div>
     <details>
       <summary>${phrase('sshd.verification')}</summary>
       ${displayLines(c, 'diagnostics').map((line) => html`<p class="small break">${line}</p>`)}
@@ -237,7 +233,15 @@ export function policyCard(ctx) {
     !ctx.error
   )
     return '';
-  return card('OpenSSH', details);
+  return card(
+    'OpenSSH',
+    details,
+    html`<div class="actions">
+      ${s.publickey !== false && c.timed_keys !== false && !s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', phrase('sshd.prepare'), 'terminal', 'prepare') : ''}
+      ${canDraft || c.can_draft === false ? button('ssh-policy', phrase('sshd.configure'), { disabled: !canDraft }) : ''}
+      ${button('ssh-reload', phrase('sshd.check_config'), { symbol: 'rotate', title: phrase('sshd.reload') })}
+    </div>`,
+  );
 }
 
 export function watchPolicy(ctx) {
@@ -349,12 +353,22 @@ on('ssh-restore', () => finish(false));
 async function review(ctx, f, payload, mfa = false) {
   requireHttps();
   const prefix = mfa ? 'ssh-mfa' : 'ssh-config';
+  const sync = payload.sync_protection && followPort(ctx).sync;
+  if (payload.sync_protection && !sync) throw new MessageError(phrase('sshd.changed'));
   const review = await call(prefix + '-plan', payload, ctx.signal, ctx.node);
   if (!open(ctx, f)) return;
   const port = payload.changes?.port;
   const network = review.port_change;
+  const agrees = (row) =>
+    sync
+      ? row?.port === port &&
+        row.before === sync.current &&
+        row.source === sync.source &&
+        row.action === sync.action
+      : row == null;
   if (
     !review.plan ||
+    !agrees(network?.protection) ||
     (port != null && review.after?.port !== port) ||
     (network != null &&
       (port == null ||
@@ -362,6 +376,7 @@ async function review(ctx, f, payload, mfa = false) {
         !ctx.config.port_source ||
         network.source !== ctx.config.port_source ||
         network.socket !== ctx.config.socket ||
+        (network.socket_source ?? null) !== (ctx.config.socket_source ?? null) ||
         typeof network.manual_firewall !== 'boolean')) ||
     (port != null && ctx.config.port_source && !network) ||
     !review.changes?.length ||
@@ -389,6 +404,7 @@ async function review(ctx, f, payload, mfa = false) {
         ${displayLines(review, 'changes').map((v) => html`<li>${v}</li>`)}
       </ul>
       ${displayLines(review, 'warnings').map((v) => html`<small class="break">${v}</small>`)}
+      ${network?.protection ? html`${protectionChange(network.protection)}<small>${phrase('ssh_ports.rollback')}</small>` : ''}
       ${network ? html`<label class="row ssh-check"><input type="checkbox" required name="network" />${phrase('sshd.check_network', { port: String(port) })}</label>` : ''}
       <label class="row ssh-check"
         ><input
@@ -414,7 +430,8 @@ async function review(ctx, f, payload, mfa = false) {
           ctx.node,
         );
         if (!active(ctx)) return;
-        if (!res.pending) throw new MessageError(phrase('sshd.not_confirmed'));
+        if (!res.pending || !agrees(res.pending.protection))
+          throw new MessageError(phrase('sshd.not_confirmed'));
         if (ctx.user && payload.changes?.managed_keys && res.pending.ticket)
           continueKey = { node: ctx.node, user: ctx.user, ticket: res.pending.ticket };
         if (open(ctx, el)) close();
@@ -503,11 +520,48 @@ onChange('ssh-login-method', (_, input) => {
   }
   f.querySelector('[type=submit]').disabled = !!reason || !f.elements.admin;
 });
+function portFields(ctx) {
+  const c = ctx.config;
+  const port = c.settings.port;
+  if (!c.port_editable)
+    return html`<div>
+      <b>${phrase('sshd.tcp')} · ${port}</b>
+      <p class="break">${c.port_reason || phrase('sshd.port_unknown')}</p>
+    </div>`;
+  return html` ${field('port', phrase('sshd.tcp'), port, { type: 'number', min: 1, max: 65535, required: true })}
+    ${c.port_source ? html`<small class="break">${phrase(c.socket ? 'sshd.socket_file' : 'sshd.file', { path: c.port_source })}</small>` : ''}
+    ${c.socket_source ? html`<small class="break">${phrase('ssh_ports.override')} · ${c.socket_source}</small>` : ''}
+    <div data-ssh-follow aria-live="polite" hidden>${followFields(ctx)}</div>`;
+}
+function followFields(ctx) {
+  const { sync, reason } = followPort(ctx);
+  return html` ${
+      sync
+        ? html`<label class="row ssh-check">
+              <input type="checkbox" name="sync" />
+              ${phrase('ssh_ports.follow')}
+            </label>
+            <small>${phrase('ssh_ports.rule_port')} ${sync.current}</small>
+            ${sync.preliminary ? html`<small>${phrase('ssh_ports.verify_rule')}</small>` : ''}`
+        : html`<p class="small break">${reason}</p>`
+    }
+    <small class="break">${phrase('ssh_ports.separate')}</small>`;
+}
+document.addEventListener('input', (e) => {
+  if (e.target.name !== 'port') return;
+  const f = e.target.form;
+  const follow = f?.querySelector('[data-ssh-follow]');
+  if (!follow) return;
+  follow.hidden = Number(e.target.value) === current().config.settings.port;
+  if (follow.hidden && f.elements.sync) f.elements.sync.checked = false;
+});
 export function editSsh(id) {
   const ctx = current();
   requireHttps();
-  const { settings: s, port_editable, port_reason } = ctx.config;
+  const { settings: s, port_editable } = ctx.config;
   const setup = id === 'prepare';
+  const portOnly = id === 'port';
+  if (portOnly && !port_editable) throw new MessageError(phrase('sshd.check_first'));
   if (setup && ctx.config.timed_keys === false)
     throw new MessageError(phrase('sshd.timed_requires'));
   const bootstrap = setup && ctx.config.prepare_root && !s?.managed_keys;
@@ -521,45 +575,40 @@ export function editSsh(id) {
     modes.unshift([s.root, phrase('sshd.keep', { mode: rootModes[s.root] || s.root })]);
   step(
     ctx,
-    setup ? phrase('sshd.prepare_keys') : phrase('sshd.configure'),
+    setup
+      ? phrase('sshd.prepare_keys')
+      : portOnly
+        ? phrase('ssh_ports.edit')
+        : phrase('sshd.configure'),
     html` ${
       setup
         ? html`<p>${phrase('sshd.first_key')}</p>`
-        : html` ${!ctx.config.editable ? html`<small class="gold">${ctx.config.reason}</small>` : ''}
+        : portOnly
+          ? html`${!ctx.config.editable ? html`<small class="gold">${ctx.config.reason}</small>` : ''}
             ${ctx.config.root_admin ? html`<small>${phrase('sshd.root_admin')}</small>` : ''}
-            ${s.publickey !== false && ctx.config.timed_keys !== false && !s.managed_keys && !ctx.config.root_admin ? toggle('managed', phrase('sshd.enable_keys'), false) : ''}
-            ${loginMethods(ctx.config, s)}
-            ${select(
-              'root',
-              phrase('ssh_alert.root'),
-              modes.filter(
-                ([k]) =>
-                  (s.root !== 'forced-commands-only' && !(s.key_only && s.root === 'no')) ||
-                  k !== 'prohibit-password',
-              ),
-              s.root,
-            )}
-            ${
-              port_editable
-                ? field('port', phrase('sshd.tcp'), s.port, {
-                    type: 'number',
-                    min: 1,
-                    max: 65535,
-                    required: true,
-                  })
-                : html`<div>
-                    <b>${phrase('sshd.tcp')} · ${s.port}</b>
-                    <p class="break">${port_reason || phrase('sshd.port_unknown')}</p>
-                  </div>`
-            }
-            ${port_editable && ctx.config.port_source ? html`<small class="break">${phrase(ctx.config.socket ? 'sshd.socket_file' : 'sshd.file', { path: ctx.config.port_source })}</small>` : ''}
-            <details>
-              <summary>${phrase('sshd.filters')}</summary>
-              <p>${phrase('sshd.filters_hint')}</p>
-              <div class="col">
-                ${filters.map(([name, label]) => field(name, label, s[name].join(', '), { maxLength: 2048 }))}
-              </div>
-            </details>`
+            ${portFields(ctx)}`
+          : html` ${!ctx.config.editable ? html`<small class="gold">${ctx.config.reason}</small>` : ''}
+              ${ctx.config.root_admin ? html`<small>${phrase('sshd.root_admin')}</small>` : ''}
+              ${s.publickey !== false && ctx.config.timed_keys !== false && !s.managed_keys && !ctx.config.root_admin ? toggle('managed', phrase('sshd.enable_keys'), false) : ''}
+              ${loginMethods(ctx.config, s)}
+              ${select(
+                'root',
+                phrase('ssh_alert.root'),
+                modes.filter(
+                  ([k]) =>
+                    (s.root !== 'forced-commands-only' && !(s.key_only && s.root === 'no')) ||
+                    k !== 'prohibit-password',
+                ),
+                s.root,
+              )}
+              ${portFields(ctx)}
+              <details>
+                <summary>${phrase('sshd.filters')}</summary>
+                <p>${phrase('sshd.filters_hint')}</p>
+                <div class="col">
+                  ${filters.map(([name, label]) => field(name, label, s[name].join(', '), { maxLength: 2048 }))}
+                </div>
+              </details>`
     }
     ${
       bootstrap
@@ -570,7 +619,8 @@ export function editSsh(id) {
     (d, f) => {
       const changes = {};
       if (setup || d.managed) changes.managed_keys = true;
-      if (!setup) {
+      if (!setup && port_editable && Number(d.port) !== s.port) changes.port = Number(d.port);
+      if (!setup && !portOnly) {
         if ((!s.key_only || ctx.config.auth_controls) && s.password !== (d.password === 'yes')) {
           changes.password = d.password === 'yes';
           if (s.key_only) {
@@ -581,7 +631,6 @@ export function editSsh(id) {
         if (ctx.config.auth_controls && s.publickey !== (d.publickey === 'yes'))
           changes.publickey = d.publickey === 'yes';
         if (s.root !== d.root) changes.root = d.root;
-        if (port_editable && Number(d.port) !== s.port) changes.port = Number(d.port);
         for (const [key] of filters) {
           const names = parsedList(d[key]);
           if (JSON.stringify([...s[key]].sort()) !== JSON.stringify(names)) changes[key] = names;
@@ -593,11 +642,27 @@ export function editSsh(id) {
         throw new MessageError(phrase('sshd.key_separate'));
       if (changes.password && d.root === 'yes' && !s.password)
         throw new MessageError(phrase('sshd.root_key'));
-      return review(ctx, f, { verify_user: bootstrap ? 'root' : d.admin, changes });
+      return review(ctx, f, {
+        verify_user: bootstrap ? 'root' : d.admin,
+        changes,
+        ...(changes.port && d.sync ? { sync_protection: true } : {}),
+      });
     },
   );
 }
-on('ssh-policy', editSsh);
+function openPolicy(id) {
+  const ctx = current();
+  editSsh(id);
+  const follow = $('#modal [data-ssh-follow]');
+  if (!follow || !ctx.protectionRead) return;
+  const update = () => {
+    if (open(ctx, follow)) paint(follow, followFields(ctx));
+  };
+  // Keep the entire SSH form usable while Fail2ban is still responding.
+  void ctx.protectionRead.then(update, update);
+}
+on('ssh-policy', openPolicy);
+on('ssh-port', () => openPolicy('port'));
 
 on('ssh-user-policy', () => {
   const ctx = current();

@@ -30,8 +30,8 @@ fn push(
     if cursor.down == down {
         return Ok(());
     }
-    let language = locales::destination(db, channel)?;
-    let message = message.render(language);
+    let (language, zone) = locales::preferences(db, channel)?;
+    let message = message.render(language, &DisplayClock::new(&zone), db, node);
     let prior_state = prior(db, cursor.last)?;
     let blocked = matches!(prior_state.as_deref(), Some("waiting" | "deferred"));
     let message = if !down && !blocked && prior_state.as_deref() != Some("sent") {
@@ -79,7 +79,7 @@ fn push(
             &format!("{warning} "),
         )?;
     }
-    locales::remember(db, id, channel, language, None)?;
+    locales::remember(db, id, channel, language, &zone, None, None)?;
     crate::store::put(db, &key, &Cursor { down, last: id })
 }
 
@@ -159,6 +159,7 @@ pub(super) async fn load_transition(
     index: usize,
     alarm: bool,
     message: Text,
+    at: i64,
 ) -> Result<()> {
     let node = node.to_owned();
     let rule = rule.clone();
@@ -175,6 +176,7 @@ pub(super) async fn load_transition(
                         && r.minutes == rule.minutes),
                 crate::language::Msg("server.delivery.rules")
             );
+            let report = ReportKind::Load(rule.minutes).at(at, message);
             for channel in routes.into_iter().flatten() {
                 if cfg.channels.get(channel).is_some_and(|c| c.enabled) {
                     push(
@@ -183,7 +185,7 @@ pub(super) async fn load_transition(
                         &node,
                         &format!("load-{index}"),
                         alarm,
-                        Content::Event(&message, None),
+                        report.content(),
                     )?;
                 }
             }
@@ -240,13 +242,21 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
                 .ok_or(crate::language::Msg("server.delivery.destination"))?;
             let skipped = crate::store::get::<Overflow>(db, &key)?
                 .ok_or(crate::language::Msg("server.delivery.queue"))?;
-            let language = locales::destination(db, channel)?;
+            let (language, zone) = locales::preferences(db, channel)?;
             let message = language.format(
                 "delivery.overflow",
                 &json!({"server":node,"ssh":skipped.ssh,"other":skipped.other}),
             );
             enqueue(db, channel, node, &message, false)?;
-            locales::remember(db, db.last_insert_rowid(), channel, language, None)?;
+            locales::remember(
+                db,
+                db.last_insert_rowid(),
+                channel,
+                language,
+                &zone,
+                None,
+                None,
+            )?;
             db.execute("DELETE FROM kv WHERE k=?1", [key])?;
         }
     }
@@ -259,18 +269,19 @@ impl Notifications {
     pub(crate) fn enqueue_ssh_localized(
         db: &Connection,
         node: &str,
-        packets: impl Fn(i64, Language) -> Result<Vec<String>>,
+        packets: impl Fn(i64, Language, &DisplayClock) -> Result<Vec<SshPacket>>,
     ) -> Result<(Vec<String>, bool)> {
         let mut routes = Vec::new();
         let mut full = false;
         for dest in live_routes(db, node, "urgent")? {
             let route = destination(db, "urgent", &dest, node)?;
-            let language = locales::destination(db, &dest)?;
-            let messages = packets(route.since, language)?;
+            let (language, zone) = locales::preferences(db, &dest)?;
+            let messages = packets(route.since, language, &DisplayClock::new(&zone))?;
             if messages.is_empty() {
                 continue;
             }
-            for (i, message) in messages.iter().enumerate() {
+            for (i, packet) in messages.iter().enumerate() {
+                let message = &packet.text;
                 let id = if queue_has_room(db, &dest)? {
                     enqueue(db, &dest, node, message, false)?;
                     db.last_insert_rowid()
@@ -278,15 +289,12 @@ impl Notifications {
                     defer_once(db, &dest, node, message)?
                         .ok_or(crate::language::Msg("server.delivery.queue"))?
                 } else {
-                    let skipped = messages[i..]
-                        .iter()
-                        .map(|row| row.lines().count() as u64)
-                        .sum();
+                    let skipped = messages[i..].iter().map(|row| row.events).sum();
                     overflow(db, &dest, node, skipped)?;
                     full = true;
                     break;
                 };
-                locales::remember(db, id, &dest, language, None)?;
+                locales::remember(db, id, &dest, language, &zone, None, None)?;
             }
             routes.push(dest);
         }
@@ -367,7 +375,14 @@ impl LinkState {
                 args: json!({"server":name}),
             };
             notifications
-                .incident(db, id, "agent", down, message, None)
+                .incident(
+                    db,
+                    id,
+                    "agent",
+                    down,
+                    ReportKind::Agent.at(at, message),
+                    None,
+                )
                 .await?;
             self.reported_down = Some(down);
         }
@@ -395,10 +410,11 @@ mod tests {
         notify.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":"https://example.invalid/b"}})).await?;
         db.run(move |db| {
             assert!(crate::store::get::<Overflow>(db, "urgent-overflow:webhook:local")?.is_none());
-            let (routes, full) = Notifications::enqueue_ssh_localized(db, "local", |since, _| {
-                assert!(since > cutoff);
-                Ok(vec![])
-            })?;
+            let (routes, full) =
+                Notifications::enqueue_ssh_localized(db, "local", |since, _, _| {
+                    assert!(since > cutoff);
+                    Ok(vec![])
+                })?;
             assert!(routes.is_empty() && !full);
             promote(db, "webhook")?;
             assert_eq!(
@@ -432,8 +448,11 @@ mod tests {
                         defer_once(db, "webhook", "local", "older")?;
                     }
                     let ssh = || {
-                        Notifications::enqueue_ssh_localized(db, "local", |_, _| {
-                            Ok(vec!["SSH · one\ntwo\nthree".into()])
+                        Notifications::enqueue_ssh_localized(db, "local", |_, _, _| {
+                            Ok(vec![SshPacket {
+                                text: "SSH · one\ntwo\nthree\nReview".into(),
+                                events: 3,
+                            }])
                         })
                     };
                     if ssh_first {
@@ -444,7 +463,7 @@ mod tests {
                         assert!(ssh()?.1);
                     }
                     let kept = if ssh_first {
-                        "SSH · one\ntwo\nthree"
+                        "SSH · one\ntwo\nthree\nReview"
                     } else {
                         "Backup fault"
                     };
@@ -541,9 +560,11 @@ mod tests {
                 promote(db,channel)?;
                 promote(db,channel)?;
                 assert_eq!(count(channel,"waiting")?,1);
-                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Disconnected for over 2 minutes'",[channel])?,1);
+                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message=?2", params![channel,
+                    "Edge · Disconnected for over 2 minutes\nTime  1970-01-01 00:02:00 UTC\n\nArivo is no longer receiving fresh readings. Under Servers, check the agent and its connection to the panel."] )?,1);
                 promote(db,channel)?;
-                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Connection restored'",[channel])?,1);
+                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message=?2", params![channel,
+                    "Edge · Connection restored\nTime  1970-01-01 00:02:40 UTC\n\nThe agent is reporting again. Check the latest readings under Overview → Monitoring."] )?,1);
                 assert_eq!(count(channel,"deferred")?,0);
             }
             Ok(())

@@ -28,7 +28,7 @@ pub(super) fn path(absolute: &str) -> PathBuf {
     }
 }
 
-pub(super) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
+pub(crate) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path)
         .map_err(|error| crate::language::Msg("server.ssh.config_missing").because(error))?;
     // SAFETY: geteuid takes no arguments and returns a scalar.

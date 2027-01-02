@@ -4,6 +4,9 @@ use super::*;
 use crate::language::{Labels, Msg, Text};
 use std::os::unix::fs::MetadataExt;
 
+#[path = "ssh_protection_port.rs"]
+pub(crate) mod port_sync;
+
 const CLIENT: &str = "/usr/bin/fail2ban-client";
 const UNKNOWN: crate::language::Msg = crate::language::Msg("server.ssh.jail_unknown");
 const CUSTOM: crate::language::Msg = crate::language::Msg("server.ssh.jail_custom");
@@ -42,6 +45,8 @@ struct Status {
     blocked: Vec<Ban>,
     blocked_known: bool,
     writable: bool,
+    #[serde(skip)]
+    legacy: bool,
     reason: String,
     labels: Labels,
 }
@@ -360,6 +365,7 @@ async fn read_rules(
     // The port property alone is not evidence that the action uses it.
     rules.port = port;
     rules.service_name = raw == "ssh";
+    status.legacy = legacy;
     ensure!(!legacy, crate::language::Msg("server.ssh.chain"));
     ensure!(
         rules.maxretry > 0 && rules.findtime > 0 && rules.bantime > 0,
@@ -434,6 +440,8 @@ struct SshPorts {
     configured: BTreeSet<u16>,
     listening: BTreeSet<u16>,
     socket: bool,
+    #[serde(skip)]
+    incomplete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     issue: Option<Msg>,
 }
@@ -443,7 +451,7 @@ impl SshPorts {
         if port == 0 {
             return "no_rule";
         }
-        if self.listening.is_empty() || self.issue.is_some() {
+        if self.listening.is_empty() || self.issue.is_some() || self.incomplete {
             return "unknown";
         }
         if !self.listening.contains(&port) {
@@ -505,16 +513,35 @@ fn service_port(raw: &str) -> Result<u16> {
         .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.service_port")))
 }
 
-fn socket_ports(unit: &str) -> BTreeSet<u16> {
-    if !unit.lines().any(|l| l == "ActiveState=active") {
-        return BTreeSet::new();
+fn socket_ports(unit: &str) -> (BTreeSet<u16>, bool) {
+    let mut ports = BTreeSet::new();
+    let state = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="));
+    if state != Some("active") {
+        return (ports, state == Some("inactive"));
     }
-    unit.lines()
-        .filter_map(|line| line.strip_prefix("Listen="))
-        .flat_map(|line| line.split("(Stream)"))
-        .filter_map(|addr| addr.trim().rsplit_once(':')?.1.parse().ok())
-        .filter(|port| *port > 0)
-        .collect()
+    let mut complete = true;
+    for row in unit.lines().filter_map(|line| line.strip_prefix("Listen=")) {
+        complete &= row.trim_end().ends_with("(Stream)");
+        for addr in row
+            .split("(Stream)")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match addr
+                .rsplit_once(':')
+                .and_then(|(_, n)| n.parse::<u16>().ok())
+            {
+                Some(port) if port > 0 => {
+                    ports.insert(port);
+                }
+                _ => complete = false,
+            }
+        }
+    }
+    complete &= !ports.is_empty();
+    (ports, complete)
 }
 
 async fn ssh_ports(run: &impl AsyncFn(&str, &[&str]) -> Result<String>) -> SshPorts {
@@ -543,24 +570,37 @@ async fn ssh_ports(run: &impl AsyncFn(&str, &[&str]) -> Result<String>) -> SshPo
         ),
         run("/usr/bin/ss", &["-H", "-ltnp"])
     );
+    let config = config.unwrap_or_default();
     let configured = config
-        .unwrap_or_default()
         .lines()
-        .filter_map(|line| line.strip_prefix("port "))
+        .filter_map(|line| crate::ssh_config::directive(line, "port"))
         .map(|s| s.parse::<u16>().ok().filter(|p| *p > 0))
         .collect::<Option<BTreeSet<_>>>()
         .unwrap_or_default();
+    // A numeric Port is only a default. Before a reload the running daemon
+    // can still accept it while a new ListenAddress specifies a different
+    // port. Never repair the jail against that transient combination.
+    let listen_matches = config
+        .lines()
+        .filter_map(|line| crate::ssh_config::directive(line, "listenaddress"))
+        .all(|address| {
+            address
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| configured.contains(&addr.port()))
+        });
     let no_sockets = sockets.is_err();
     let no_unit = unit.is_err();
-    let no_service = service.is_err();
-    let pid = service
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|p| *p > 1);
+    let pid = service.ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let no_service = pid.is_none_or(|pid| pid == 1);
+    let pid = pid.filter(|p| *p > 1);
     let daemon = pid.map(|pid| format!("\"sshd\",pid={pid},"));
-    let expected = socket_ports(&unit.unwrap_or_default());
+    let (expected, stable) = socket_ports(&unit.unwrap_or_default());
+    // A daemon can continue to serve while its socket unit is changing.
+    // Keep diagnostics, but never derive a persistent port from a partial
+    // or ambiguous observation of either source.
     let mut ports = SshPorts {
         configured,
+        incomplete: no_service || no_unit || !stable,
         ..Default::default()
     };
     for line in sockets.unwrap_or_default().lines() {
@@ -581,6 +621,8 @@ async fn ssh_ports(run: &impl AsyncFn(&str, &[&str]) -> Result<String>) -> SshPo
     }
     ports.issue = if no_sockets {
         Some(Msg("server.ssh_jail.tcp"))
+    } else if !listen_matches {
+        Some(Msg("server.ssh_jail.address_ports"))
     } else if !expected.is_subset(&ports.listening) {
         Some(Msg("server.ssh_jail.socket"))
     } else if ports.listening.is_empty() {
@@ -853,7 +895,13 @@ async fn apply(
     Ok(proof)
 }
 
-pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
+pub(super) async fn execute(root: &std::path::Path, op: &str, data: &Value) -> Result<Value> {
+    if op != "ssh-protection" {
+        crate::ssh_config::guard(root)?;
+    }
+    if op != "ssh-protection" && data["action"] == "sync-port" {
+        return port_sync::execute(root, op, data).await;
+    }
     let installed = std::fs::symlink_metadata(CLIENT)
         .is_ok_and(|info| info.is_file() && info.uid() == 0 && info.mode() & 0o022 == 0);
     let client = async |args: &[&str]| run_command(CLIENT, args).await;
@@ -862,6 +910,7 @@ pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
         let mut view = serde_json::to_value(&status)?;
         let (ports, recent) = tokio::join!(ssh_ports(&run_command), journal(now() - 600, false));
         ports.annotate(&status, &mut view);
+        port_sync::annotate(root, &status, &ports, &mut view).await;
         let recent = recent.ok();
         view["journal"] = json!(recent.is_some());
         view["partial"] = json!(recent.as_ref().is_some_and(|(_, part)| *part));
@@ -1228,15 +1277,15 @@ done";
         let run = async |program: &str, args: &[&str]| -> Result<String> {
             let case = mode.get();
             let raw = match (program, args) {
-                ("/usr/sbin/sshd", ["-T"]) => {
-                    if case == "pending" {
-                        "port 22"
-                    } else if case == "many" {
-                        "port 2205\nport 3306"
-                    } else {
-                        "port 2205"
-                    }
-                }
+                ("/usr/sbin/sshd", ["-T"]) => match case {
+                    "pending" => "port 22",
+                    "many" => "port 2205\nport 3306",
+                    "staged" => "Port 2205\nListenAddress [::]:2322",
+                    "mixed" => "port 2205\nlistenaddress 0.0.0.0:2205\nlistenaddress [::]:2222",
+                    "bad" => "port 2205\nlistenaddress malformed:2205",
+                    "addresses" => "Port 2205\nListenAddress 0.0.0.0:2205\nListenAddress [::]:2205",
+                    _ => "port 2205",
+                },
                 ("/usr/bin/systemctl", args) if args.last() == Some(&"ssh.service") => {
                     if case == "socket" { "0" } else { "107" }
                 }
@@ -1271,7 +1320,7 @@ LISTEN 0 128 *:22 *:* users:(("other",pid=120,fd=6))"#
             };
             Ok(raw.into())
         };
-        for source in ["daemon", "socket"] {
+        for source in ["daemon", "socket", "addresses"] {
             mode.set(source);
             let result = ssh_ports(&run).await;
             assert_eq!(result.listening, BTreeSet::from([2205]));
@@ -1294,6 +1343,9 @@ LISTEN 0 128 *:22 *:* users:(("other",pid=120,fd=6))"#
             ("other", "unknown"),
             ("many", "multiple"),
             ("pending", "pending"),
+            ("staged", "unknown"),
+            ("mixed", "unknown"),
+            ("bad", "unknown"),
         ] {
             mode.set(case);
             let actual = ssh_ports(&run).await;

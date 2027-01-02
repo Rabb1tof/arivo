@@ -6,6 +6,7 @@ use std::os::unix::fs::DirBuilderExt;
 const REVIEWS: &str = "ssh-config-reviews";
 const LAST: &str = "ssh-config-outcome.json";
 const CAPTION: &str = "ssh-config-caption.json";
+const JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
 const RECOVERY: &str = "arivo-ssh-config-recover.service";
 const UNIT: &str = "[Unit]
 Description=Arivo SSH configuration rollback on startup
@@ -26,6 +27,14 @@ ExecStart=/usr/local/bin/arivo ssh-config-recover --boot
 [Install]
 WantedBy=multi-user.target
 ";
+
+// Keep the exact legacy unit when no jail change is pending. A crash
+// between updating this unit and publishing (or retiring) the journal
+// still runs cleanup on the next boot. Never pull in a stopped Fail2ban.
+fn protection_unit() -> String {
+    UNIT.replace("/pending-ssh-config/state.json", "")
+        .replace("Before=", "Before=fail2ban.service\nBefore=")
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +94,14 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
         "port_change":proposal.port.as_ref().map(|p|json!({"source":current.origin.label(),"socket":p.socket.is_some(),"manual_firewall":p.manual,"port":proposal.desired.settings.port})),
         "verify_user":proposal.verify_user,"verify_password":proposal.verify_password,"user":proposal.user,"method":proposal.method,
         "summary":proposal.summary.english(),"labels":{"summary":proposal.summary}});
+    if let Some(port) = &proposal.port {
+        if let Some(source) = port.socket.as_ref().and_then(port::Socket::source) {
+            result["port_change"]["socket_source"] = json!(source);
+        }
+        if let Some(change) = &port.protection {
+            result["port_change"]["protection"] = change.summary();
+        }
+    }
     explain_lines(&mut result, "changes", &proposal.changes);
     explain_lines(&mut result, "warnings", &proposal.warnings);
     Ok(result)
@@ -160,6 +177,13 @@ struct Fragment {
     change: Change,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProtectionRollback {
+    Started,
+    ListenerChecked,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Trial {
@@ -180,6 +204,12 @@ pub(super) struct Trial {
     fragment: Option<Fragment>,
     #[serde(default)]
     socket: Option<port::Socket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    socket_target: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection: Option<port_sync::Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection_rollback: Option<ProtectionRollback>,
     pam: Option<Change>,
     prior: BTreeSet<String>,
     ready: u64,
@@ -205,6 +235,50 @@ fn key_stamp(state: &Snapshot, backup: &str, target: &str) -> Result<String> {
 }
 
 impl Trial {
+    pub(super) fn recovery_reason(&self) -> Option<Msg> {
+        self.protection_rollback.map(|phase| match phase {
+            ProtectionRollback::Started => Msg("server.ssh_jail.sync_rollback"),
+            ProtectionRollback::ListenerChecked => Msg("server.ssh_jail.sync_listener_checked"),
+        })
+    }
+
+    fn rolling_back(&mut self, root: &Path, phase: ProtectionRollback) {
+        if self.protection.is_none() || self.protection_rollback == Some(phase) {
+            return;
+        }
+        // A failed progress write must not prevent the original rollback.
+        // Atomic replacement retains a complete journal on either side.
+        self.protection_rollback = Some(phase);
+        if self.save(&journal(root)).is_err() {
+            eprintln!("Arivo: {}", Msg("server.ssh_policy.save_failure"));
+        }
+    }
+
+    fn save(&self, file: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(
+            bytes.len() as u64 <= JOURNAL_LIMIT,
+            Msg("server.ssh.recovery_record")
+        );
+        write_atomic(file, bytes, 0o600)
+    }
+
+    // Keep the original file only once. Derive the exact candidate again
+    // during recovery, including after a crash between the two file writes.
+    fn socket_edit(&self) -> Result<Option<port::Edit>> {
+        let Some(socket) = &self.socket else {
+            ensure!(self.socket_target.is_none(), DRIFT);
+            return Ok(None);
+        };
+        ensure!(
+            socket.port == self.port && self.socket_target != Some(self.port),
+            DRIFT
+        );
+        let edit = socket.edit(self.socket_target.unwrap_or(self.port))?;
+        ensure!(edit.is_some() == self.socket_target.is_some(), DRIFT);
+        Ok(edit)
+    }
+
     fn kind(&self) -> &'static str {
         if self.user.is_empty() {
             "config"
@@ -307,6 +381,9 @@ impl Trial {
             "summary":self.summary,"verify_user":self.verify_user,"verify_password":self.verify_password,"user":self.user,"method":self.method,
             "verified":admin&&extra,"backup_verified":admin,"factor_verified":extra});
         explain(&mut row, "reason", reason.as_ref());
+        if let Some(change) = &self.protection {
+            row["protection"] = change.summary();
+        }
         if let Some(text) = caption(root, self) {
             row["labels"]["summary"] = json!(text);
         }
@@ -336,9 +413,16 @@ pub(super) fn pending(root: &Path) -> Result<Option<Trial>> {
         return Ok(None);
     }
     host::trusted(&dir, true)?;
+    let jail = dir.join("jail-only");
+    if jail.try_exists()? {
+        ensure!(host::trusted(&jail, false)?.mode() & 0o777 == 0o600, DRIFT);
+        let ticket = runtime::read_limited(&jail, 32)?;
+        ensure!(valid_ticket(&ticket), DRIFT);
+        return Ok(None);
+    }
     let file = journal(root);
     host::trusted(&file, false)?;
-    let value: Trial = serde_json::from_slice(&runtime::read_limited(&file, 4 * 1024 * 1024)?)?;
+    let value: Trial = serde_json::from_slice(&runtime::read_limited(&file, JOURNAL_LIMIT)?)?;
     ensure!(
         value.ticket.len() == 32 && value.ticket.bytes().all(|c| c.is_ascii_hexdigit()),
         crate::language::Msg("server.ssh.recovery_record")
@@ -365,16 +449,22 @@ pub(super) fn last(root: &Path) -> Value {
         )
 }
 
-async fn prepare_recovery_unit() -> Result<()> {
+async fn prepare_recovery_unit(protection: bool) -> Result<()> {
     let unit = host::path(&format!("/etc/systemd/system/{RECOVERY}"));
     host::trusted(unit.parent().unwrap(), true)?;
+    let ordered = protection_unit();
+    let expected = if protection { ordered.as_str() } else { UNIT };
     if unit.is_symlink() || unit.try_exists()? {
+        let current = host::read(&unit)?;
         ensure!(
-            host::read(&unit)?.text == UNIT,
+            current.text == UNIT || current.text == ordered,
             crate::language::Msg("server.ssh.recovery_unit")
         );
+        if current.text != expected {
+            write_atomic(&unit, expected, current.mode)?;
+        }
     } else {
-        write_atomic(&unit, UNIT, 0o644)?;
+        write_atomic(&unit, expected, 0o644)?;
     }
     // Enable updates the boot symlink. Refresh systemd exactly once and
     // verify its loaded unit before starting the user's rollback window.
@@ -389,7 +479,7 @@ async fn prepare_recovery_unit() -> Result<()> {
         &[
             "show",
             "--no-pager",
-            "--property=LoadState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload",
+            "--property=LoadState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload,Before",
             "--",
             RECOVERY,
         ],
@@ -407,6 +497,11 @@ async fn prepare_recovery_unit() -> Result<()> {
         ]
         .iter()
         .all(|v| actual.lines().any(|line| line == *v))
+            && host::read(&unit)?.text == expected
+            && (!protection
+                || host::property(&actual, "Before").is_some_and(|units| units
+                    .split_ascii_whitespace()
+                    .any(|u| u == "fail2ban.service")))
             && !actual
                 .lines()
                 .any(|line| line.starts_with("DropInPaths=") && line != "DropInPaths="),
@@ -450,6 +545,60 @@ async fn arm(ticket: &str) -> Result<()> {
     Ok(())
 }
 
+fn valid_ticket(ticket: &[u8]) -> bool {
+    ticket.len() == 32
+        && ticket
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub(crate) async fn arm_protection(ticket: &str) -> Result<()> {
+    ensure!(
+        valid_ticket(ticket.as_bytes()),
+        Msg("server.ssh.recovery_record")
+    );
+    prepare_recovery_unit(true).await?;
+    arm(ticket).await
+}
+
+// Called only under the deployment lock. A cleanup error after committing
+// a decision must never be treated as permission to repeat the operation.
+pub(crate) async fn finish_protection(root: &Path) {
+    #[cfg(test)]
+    if TEST_HOST.try_with(|_| ()).is_err() {
+        return;
+    }
+    if !matches!(root.join(PENDING).try_exists(), Ok(false)) {
+        return;
+    }
+    let unit = host::path(&format!("/etc/systemd/system/{RECOVERY}"));
+    if let Ok(doc) = host::read(&unit)
+        && doc.text == protection_unit()
+        && (write_atomic(&unit, UNIT, doc.mode).is_err()
+            || host::run(host::CTL, &["daemon-reload"], 30, 8192)
+                .await
+                .is_err())
+    {
+        eprintln!("Arivo: {}", Msg("server.ssh.recovery_reload"));
+    }
+}
+
+pub(crate) async fn disarm_protection(ticket: &str) {
+    #[cfg(test)]
+    if TEST_HOST.try_with(|_| ()).is_err() {
+        return;
+    }
+    if valid_ticket(ticket.as_bytes()) {
+        let _ = host::run(
+            host::CTL,
+            &["stop", "--no-block", &format!("{}.timer", timer(ticket))],
+            5,
+            1024,
+        )
+        .await;
+    }
+}
+
 async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()> {
     let mut record =
         json!({"at":crate::now(),"kind":trial.kind(),"state":state,"summary":trial.summary});
@@ -475,29 +624,54 @@ async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()
     let _ = fs::remove_file(root.join(CAPTION));
     let _ = fs::remove_file(closed.join("state.json"));
     let _ = fs::remove_dir(&closed);
-    let _ = host::run(
-        host::CTL,
-        &[
-            "stop",
-            "--no-block",
-            &format!("{}.timer", timer(&trial.ticket)),
-        ],
-        5,
-        1024,
-    )
-    .await;
+    disarm_protection(&trial.ticket).await;
+    if trial.protection.is_some() {
+        finish_protection(root).await;
+    }
     Ok(())
 }
 
-async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
+// If the jail needs another recovery attempt, avoid switching SSH again
+// once its original files, systemd state and actual listeners all match.
+async fn listening(trial: &Trial, live: bool) -> Result<()> {
+    let pid = if live {
+        let service = host::service().await?;
+        ensure!(
+            service.port_reason.is_none() && service.activation == trial.socket,
+            DRIFT
+        );
+        host::listeners(&service, trial.port, None).await?;
+        Some(service.pid)
+    } else {
+        if let Some(socket) = &trial.socket {
+            let report = host::system_status(port::SOCKET_QUERY).await?;
+            ensure!(&port::Socket::parse(&report, true)? == socket, DRIFT);
+        }
+        None
+    };
+    if let Some(socket) = &trial.socket {
+        let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
+        socket.bound(&lines, pid)?;
+    }
+    Ok(())
+}
+
+async fn restore(root: &Path, mut trial: Trial, reason: &str) -> Result<()> {
+    if trial.protection_rollback.is_none() {
+        trial.rolling_back(root, ProtectionRollback::Started);
+    }
     let main = host::path(host::MAIN);
     let pam = host::path(host::PAM);
-    trial.ssh.check(&main)?;
+    let mut changed = trial.ssh.check(&main)?;
     if let Some(part) = &trial.fragment {
-        part.change.check(&port::path(&part.name)?)?;
+        changed |= part.change.check(&port::path(&part.name)?)?;
     }
     if let Some(change) = &trial.pam {
-        change.check(&pam)?;
+        changed |= change.check(&pam)?;
+    }
+    let socket_edit = trial.socket_edit()?;
+    if let Some(edit) = &socket_edit {
+        changed |= Change::new(&edit.before, &edit.after).check(&port::socket_path(&edit.name)?)?;
     }
     if !host::live_for_restore().await? {
         host::prepare_inactive_check()?;
@@ -526,9 +700,14 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
         part.change.restore(&port::path(&part.name)?)?;
     }
     trial.ssh.restore(&main)?;
+    if let Some(edit) = &socket_edit {
+        Change::new(&edit.before, &edit.after).restore(&port::socket_path(&edit.name)?)?;
+    }
     host::syntax(&main).await?;
     let service_live = host::live_for_restore().await?;
-    if let Some(socket) = &trial.socket {
+    let needs_switch =
+        changed || trial.protection.is_none() || listening(&trial, service_live).await.is_err();
+    if needs_switch && let Some(socket) = &trial.socket {
         socket
             .activate(
                 trial.port,
@@ -536,7 +715,7 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
                 trial.ready == 0 || trial.machine != host::machine(root)?,
             )
             .await?;
-    } else if service_live {
+    } else if needs_switch && service_live {
         host::reload().await?;
         host::wait_ready(trial.port).await?;
     }
@@ -561,7 +740,43 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
             crate::language::Msg("server.ssh.restore_pam")
         );
     }
-    clear(root, trial, reason, service_live).await
+    if let Some(edit) = &socket_edit {
+        ensure!(
+            host::read(&port::socket_path(&edit.name)?)? == edit.before,
+            Msg("server.ssh.restore_port")
+        );
+    }
+    let listener = if trial.protection.is_some() && service_live {
+        // A retry that needed no switch already checked the listener above.
+        let verified = if needs_switch {
+            listening(&trial, true).await
+        } else {
+            Ok(())
+        };
+        if verified.is_ok() {
+            trial.rolling_back(root, ProtectionRollback::ListenerChecked);
+        }
+        verified
+    } else {
+        Ok(())
+    };
+    if let Some(change) = &trial.protection {
+        change.restore().await?;
+    }
+    // Restore both files, but do not clear a live trial with an uncertain
+    // listener. At boot a stopped service has no live listener to attest.
+    listener?;
+    clear(root, &trial, reason, service_live).await
+}
+
+async fn rollback<T>(root: &Path, trial: Trial, failure: anyhow::Error) -> Result<T> {
+    restore(root, trial, "reverted")
+        .await
+        .map_err(|error| Msg("server.ssh.rollback_failed").because(error))?;
+    bail!(Text {
+        key: "server.detail.ssh",
+        args: json!({"failure": crate::problem::detail(&failure)})
+    })
 }
 
 pub(super) async fn apply(
@@ -571,11 +786,29 @@ pub(super) async fn apply(
     token: &str,
 ) -> Result<Snapshot> {
     let review = authorize(root, &proposal, token)?;
+    let protection = proposal
+        .port
+        .as_ref()
+        .is_some_and(|p| p.protection.is_some());
+    let result = apply_review(root, current, proposal, review, protection).await;
+    if protection && result.is_err() {
+        finish_protection(root).await;
+    }
+    result
+}
+
+async fn apply_review(
+    root: &Path,
+    current: Snapshot,
+    proposal: Draft,
+    review: PathBuf,
+    protection: bool,
+) -> Result<Snapshot> {
     let pam = match (&current.pam.data, &proposal.pam) {
         (Some(old), Some(new)) if old != new => Some(Change::new(old, new)),
         _ => None,
     };
-    prepare_recovery_unit().await?;
+    prepare_recovery_unit(protection).await?;
     // Enabling recovery refreshes systemd. A changed listener, generated
     // address, or session must fail before arming or publishing a trial.
     if let Some(port) = &proposal.port {
@@ -628,6 +861,14 @@ pub(super) async fn apply(
                 change: Change::new(&e.before, &e.after),
             }),
         socket: proposal.port.as_ref().and_then(|p| p.socket.clone()),
+        socket_target: proposal
+            .port
+            .as_ref()
+            .and_then(|p| p.socket.as_ref())
+            .and_then(port::Socket::source)
+            .map(|_| proposal.desired.settings.port),
+        protection: proposal.port.as_ref().and_then(|p| p.protection.clone()),
+        protection_rollback: None,
         pam,
         prior: current.sessions.iter().map(host::Session::stamp).collect(),
         ready: 0,
@@ -637,11 +878,7 @@ pub(super) async fn apply(
         .prefix("arm-ssh-")
         .tempdir_in(root)?;
     fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))?;
-    write_atomic(
-        &scratch.path().join("state.json"),
-        serde_json::to_vec(&trial)?,
-        0o600,
-    )?;
+    trial.save(&scratch.path().join("state.json"))?;
     arm(&trial.ticket).await?;
     fs::remove_file(review)?;
     fs::rename(scratch.path(), root.join(PENDING))?;
@@ -656,6 +893,13 @@ pub(super) async fn apply(
     let pam = host::path(host::PAM);
     let result = async {
         ensure!(trial.remaining() > 60, DRIFT);
+        let socket_edit = trial.socket_edit()?;
+        if let Some(edit) = &socket_edit {
+            ensure!(
+                host::read(&port::socket_path(&edit.name)?)? == edit.before,
+                DRIFT
+            );
+        }
         if trial.method == "totp"
             && let (Some(change), Some(next)) = (&trial.pam, &proposal.pam)
         {
@@ -670,6 +914,10 @@ pub(super) async fn apply(
                 .ok_or(DRIFT)?;
             part.change.install(&port::path(&part.name)?, &edit.after)?;
         }
+        if let Some(edit) = &socket_edit {
+            Change::new(&edit.before, &edit.after)
+                .install(&port::socket_path(&edit.name)?, &edit.after)?;
+        }
         host::syntax(&main).await?;
         validate_effective(&main, &proposal.desired, &proposal.users, true).await?;
         if let Some(socket) = &trial.socket {
@@ -679,6 +927,10 @@ pub(super) async fn apply(
         } else {
             host::reload().await?;
             host::wait_ready(proposal.desired.settings.port).await?;
+        }
+        if let Some(change) = &trial.protection {
+            // Includes verification of the effective action and SSH port.
+            change.apply().await?;
         }
         if let Some(port) = &proposal.port {
             ensure!(
@@ -700,6 +952,13 @@ pub(super) async fn apply(
             expected.insert(edit.name.clone(), edit.after.clone());
         }
         ensure!(after.includes.files == expected, DRIFT);
+        if let Some(socket) = &trial.socket {
+            ensure!(after.service.port_reason.is_none(), DRIFT);
+            socket.expect(
+                after.service.activation.as_ref().ok_or(DRIFT)?,
+                proposal.desired.settings.port,
+            )?;
+        }
         ensure!(
             after.main == proposal.next
                 && after.pam.data == proposal.pam
@@ -716,18 +975,12 @@ pub(super) async fn apply(
             trial.remaining() > 15,
             crate::language::Msg("server.ssh.almost_expired")
         );
-        write_atomic(&journal(root), serde_json::to_vec(&trial)?, 0o600)?;
+        trial.save(&journal(root))?;
         Ok::<_, anyhow::Error>(after)
     }
     .await;
     if let Err(failure) = result {
-        restore(root, &trial, "reverted")
-            .await
-            .map_err(|error| crate::language::Msg("server.ssh.rollback_failed").because(error))?;
-        bail!(crate::language::Text {
-            key: "server.detail.ssh",
-            args: serde_json::json!({"failure": crate::problem::detail(&failure)})
-        });
+        return rollback(root, trial, failure).await;
     }
     result
 }
@@ -739,7 +992,10 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
         crate::language::Msg("server.ssh.other_plan")
     );
     if !commit {
-        return restore(root, &trial, "reverted").await;
+        return restore(root, trial, "reverted").await;
+    }
+    if let Some(reason) = trial.recovery_reason() {
+        bail!(reason);
     }
     ensure!(
         trial.remaining() > 0 && trial.machine == host::machine(root)?,
@@ -750,6 +1006,13 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
     ensure!(admin && target, reason.unwrap_or_else(|| DRIFT.into()));
     if trial.verify_user != "root" {
         sudo_stamp(&trial.verify_user).await?;
+    }
+    // The journal, never a caller-provided flag, decides whether the
+    // protection grant and the effective Fail2ban action need rechecking.
+    if let Some(change) = &trial.protection
+        && let Err(failure) = change.verify().await
+    {
+        return rollback(root, trial, failure).await;
     }
     ensure!(trial.remaining() > 0, DRIFT);
     clear(root, &trial, "confirmed", true).await
@@ -762,5 +1025,5 @@ pub(super) async fn expire(root: &Path, ticket: Option<&str>, boot: bool) -> Res
     if !boot && ticket != Some(&trial.ticket) {
         return Ok(());
     }
-    restore(root, &trial, "expired").await
+    restore(root, trial, "expired").await
 }

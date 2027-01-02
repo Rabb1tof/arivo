@@ -55,6 +55,7 @@ async function run(browser) {
   await require('./dashboard_controls.cjs')(browser);
   await require('./backup_placement_controls.cjs')(browser);
   await require('./ssh_protection_browser.cjs')(browser);
+  await require('./ssh_ports_browser.cjs')(browser);
   await withAppearancePage(browser, async (page) => {
     const api = await fixture(page);
     const shot = async (label) => {

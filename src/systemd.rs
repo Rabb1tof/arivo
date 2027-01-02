@@ -420,6 +420,7 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
 
 pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let id = text(&data, "id")?.to_owned();
+    node.refresh_if_needed().await?;
     let service = node.service(&id).await?;
     ensure!(
         service.kind == "systemd",
@@ -439,6 +440,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     } else {
         None
     };
+    let change = (op == "unit-apply").then(|| node.services.changing());
     let result = node
         .broker
         .run(Task::Systemd {
@@ -446,6 +448,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
             data,
         })
         .await?;
+    drop(change);
     if op == "unit-apply" {
         let changes = crate::timeline::delta(&result["before"], &result["after"]);
         let key = match field(&result, "action") {
@@ -464,13 +467,13 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
                 changes,
             )
             .await?;
-        let _ = node.refresh_services().await;
+        let _ = node.refresh_if_needed().await;
     }
     Ok(result)
 }
 
 pub fn merge_files(items: &mut Vec<Value>, files: Vec<Value>) {
-    let mut by_name = files
+    let by_name = files
         .into_iter()
         .filter_map(|r| {
             let name = field(&r, "unit_file");
@@ -481,6 +484,10 @@ pub fn merge_files(items: &mut Vec<Value>, files: Vec<Value>) {
             .then(|| (name.to_owned(), field(&r, "state").to_owned()))
         })
         .collect::<BTreeMap<_, _>>();
+    merge_states(items, by_name);
+}
+
+pub(crate) fn merge_states(items: &mut Vec<Value>, mut by_name: BTreeMap<String, String>) {
     for item in items.iter_mut() {
         if let Some(state) = by_name.remove(field(item, "unit")) {
             item["autostart"] = json!(state);

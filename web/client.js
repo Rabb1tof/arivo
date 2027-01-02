@@ -139,6 +139,13 @@ export function setSession(data) {
 export function signedIn() {
   return !!token;
 }
+export function canResumeTab() {
+  try {
+    return !!token && JSON.parse(sessionStorage.getItem(sessionKey))?.tab === token;
+  } catch {
+    return false;
+  }
+}
 export function clearSession(notify = true) {
   window.dispatchEvent(new Event('session-ended'));
   rememberProxyTransition('local', null);

@@ -367,7 +367,8 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
             crate::language::Msg("server.automation.state")
         );
         check.paused = current.paused;
-        notify(db, &s.notify, &check, &point, transition).await?;
+        let host = s.node.metrics.latest.borrow().host.name.clone();
+        notify(db, &s.notify, &check, &point, transition, &host).await?;
     }
     Ok(check.public(true))
 }
@@ -378,6 +379,7 @@ async fn notify(
     check: &Check,
     point: &Sample,
     transition: Option<&str>,
+    host: &str,
 ) -> Result<()> {
     let id = check.id;
     if let Some(state) = transition {
@@ -400,7 +402,7 @@ async fn notify(
                 &check.node,
                 &format!("probe-{id}"),
                 state == "down",
-                message.clone(),
+                crate::notify::ReportKind::Probe.on_host(point.at, message.clone(), host),
                 Some((check.key(), serde_json::to_value(check)?)),
             )
             .await?;
@@ -776,7 +778,7 @@ mod tests {
                 ..Default::default()
             };
             let edge = c.observe(point.clone());
-            notify(&db, &channels, &c, &point, edge).await?;
+            notify(&db, &channels, &c, &point, edge, "hub").await?;
             if let Some(edge) = edge {
                 notifications.push(edge);
             }
@@ -838,6 +840,14 @@ mod tests {
         choose("webhook", "de").await?;
         choose("discord", "ru").await?;
         let mut probe = Check::new(&config(), Uuid::new_v4())?;
+        probe.observer = Uuid::new_v4().to_string();
+        db.save("device:app", &json!({"name":"Public edge"}))
+            .await?;
+        db.save(
+            &format!("device:{}", probe.observer),
+            &json!({"name":"Private monitor"}),
+        )
+        .await?;
         probe.threshold = 1;
         let point = Sample {
             ok: Some(false),
@@ -847,7 +857,7 @@ mod tests {
         let edge = probe.observe(point.clone());
         assert_eq!(edge, Some("down"));
         resolve("panel", "ru")
-            .scope(notify(&db, &channels, &probe, &point, edge))
+            .scope(notify(&db, &channels, &probe, &point, edge, "hub"))
             .await?;
         let queued = channels.call(&node, "deliveries", json!({})).await?;
         assert_eq!(queued.as_array().unwrap().len(), 3);
@@ -872,7 +882,13 @@ mod tests {
                 )
             );
             assert!(field(packet, "message").contains("app.example.org:443"));
+            let body = field(packet, "message");
+            assert!(body.contains("Public edge") && !body.contains("Private monitor"));
+            assert!(!body.contains(&probe.observer) && !body.contains("hub"));
         }
+        let audit = db.events(Some("alert".into()), 1).await?.remove(0);
+        assert_eq!(audit["presentation"]["args"]["observer"], probe.observer);
+        assert_eq!(audit["presentation"]["args"]["node"], "app");
         let durable = db.load::<Value>(&probe.key()).await?.unwrap();
         for tag in ["de", "en", "ru"] {
             let locale = resolve("panel", tag);
@@ -897,7 +913,7 @@ mod tests {
         };
         let edge = resumed.observe(good.clone());
         assert_eq!(edge, Some("up"));
-        notify(&db, &channels, &resumed, &good, edge).await?;
+        notify(&db, &channels, &resumed, &good, edge, "hub").await?;
         let after = channels.call(&node, "deliveries", json!({})).await?;
         let rows = after.as_array().unwrap();
         assert_eq!(rows.len(), 6);
@@ -910,6 +926,8 @@ mod tests {
             .unwrap();
         assert_eq!(current["language"], "en");
         assert!(field(current, "message").contains("Downtime · 30 s"));
+        assert!(field(current, "message").contains("Server  Public edge"));
+        assert!(!field(current, "message").contains(&probe.observer));
         assert_eq!(resumed.last_duration, 30);
         Ok(())
     }

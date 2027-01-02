@@ -24,6 +24,8 @@ export function attach(ctx) {
 }
 export const isOwner = () => !state.member || state.access?.role === 'owner';
 export const permitted = (ctx, permission) => ctx.owner && ctx.enabled.includes(permission);
+// A Fail2ban recovery can hold the system lock without a confirmable SSH trial.
+export const sshBusy = (ctx) => !!(ctx.config?.pending || ctx.config?.protection_recovery);
 export function requireHttps() {
   if (!secure()) throw new MessageError(phrase('ssh.https'));
 }
