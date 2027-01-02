@@ -21,7 +21,7 @@ import { explanation } from './access-rules.js';
 import { deploying, submitTask } from './deployments.js';
 import { changeCatalog } from './catalog.js';
 import { bindingLabel } from './container-ports.js';
-import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { phrase, MessageError, errorText, eventCaption, setText, joinText } from './language.js';
 import { listText, number } from './format.js';
 
 const server = () => state.nodes.find((s) => s.id === state.node);
@@ -67,8 +67,21 @@ export function removeButton(id, { compact = false, service = false, last = fals
     : control;
 }
 
+export function busyProjectNotice() {
+  const notice = eventCaption({ presentation: { key: 'server.services.busy', args: {} } });
+  return html`<div class="row wrap" role="status">
+    <small class="grow break">${notice}</small>
+    ${button('reload-project', phrase('services.refresh'), { symbol: 'rotate' })}
+  </div>`;
+}
+
 function review(projects, id) {
   const p = projects.find((item) => item.id === id);
+  // Both opening and confirming removal require a fresh, settled runtime.
+  if (p?.runtime?.busy === true) {
+    dialog(joinText(phrase('navigation.project'), ' · ', id), busyProjectNotice());
+    return null;
+  }
   if (!p?.runtime?.release || !Number.isSafeInteger(p.runtime.changed))
     throw new MessageError(phrase('removal.unavailable'));
   const others = projects
@@ -199,6 +212,7 @@ on('remove-instance', async (id, source) => {
     const items = await call('projects', {}, undefined, node);
     if (!current()) return;
     const info = review(items, id);
+    if (!info) return;
     if (deploying(id)) throw new MessageError(blocked(s, id));
     const label = info.others.length ? phrase('team.remove') : phrase('removal.project');
     dialog(joinText(label, '?'), removalForm(info, s, label));
@@ -245,7 +259,9 @@ onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
       id,
     );
     if (reason) throw new MessageError(reason);
-    if (review(items, id).key !== key) throw new MessageError(phrase('removal.changed'));
+    const latest = review(items, id);
+    if (!latest) return;
+    if (latest.key !== key) throw new MessageError(phrase('removal.changed'));
     if (p.domains.length) await changeCatalog('add', p.domains, false, node);
     if (!current()) return;
     if (deploying(id)) throw new MessageError(blocked(server(), id));

@@ -1446,6 +1446,24 @@ impl Node {
             .cloned()
             .ok_or_else(|| crate::language::Msg("server.ops.service_missing").into())
     }
+    pub(crate) async fn paused_inventory(&self, error: &anyhow::Error) -> Option<Sources> {
+        if !crate::problem::Busy::refused(error)
+            || !matches!(error.downcast_ref(), Some(crate::problem::Busy::Project))
+            || self.metrics.inventory_version.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        let mut sources = self.services.sources.read().await.clone();
+        if sources.systemd.at.is_none() && sources.docker.at.is_none() {
+            return None;
+        }
+        for source in [&mut sources.systemd, &mut sources.docker] {
+            source.complete = false;
+            source.available = false;
+        }
+        Some(sources)
+    }
+
     pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
         if action == "services" {
             let refresh = if data["refresh"] == true {
@@ -1458,23 +1476,14 @@ impl Node {
                 // a temporary stop or return old rows as current. Version
                 // zero makes the next real SSE sample trigger a fresh read.
                 if data["boot"] != true
-                    && crate::problem::Busy::refused(&error)
-                    && matches!(error.downcast_ref(), Some(crate::problem::Busy::Project))
-                    && self.metrics.inventory_version.load(Ordering::Acquire) != 0
+                    && let Some(sources) = self.paused_inventory(&error).await
                 {
-                    let mut sources = self.services.sources.read().await.clone();
-                    if sources.systemd.at.is_some() || sources.docker.at.is_some() {
-                        for source in [&mut sources.systemd, &mut sources.docker] {
-                            source.complete = false;
-                            source.available = false;
-                        }
-                        let warning = Msg("server.services.busy").presentation();
-                        return Ok(json!({
-                            "items":[],"version":0,"sources":sources,"control":false,"busy":true,
-                            "warning":warning.to_string(),"warning_presentation":warning,
-                            "guarded_restart":true,"docker_guard":true,"log_history":false,"free_logs":0
-                        }));
-                    }
+                    let warning = Msg("server.services.busy").presentation();
+                    return Ok(json!({
+                        "items":[],"version":0,"sources":sources,"control":false,"busy":true,
+                        "warning":warning.to_string(),"warning_presentation":warning,
+                        "guarded_restart":true,"docker_guard":true,"log_history":false,"free_logs":0
+                    }));
                 }
                 return Err(error);
             }
@@ -1905,6 +1914,135 @@ mod tests {
     ) -> Result<()> {
         let mut socket = operation(listener, operation_name).await?;
         broker::write_packet(&mut socket, &serde_json::to_vec(&json!({"data":data}))?).await
+    }
+
+    #[tokio::test]
+    async fn project_display_requires_a_known_write_and_an_initialized_inventory() -> Result<()> {
+        use crate::deploy::{Deployment, Method};
+        let (_home, node, listener) = inventory_node()?;
+        let mut saved = Deployment {
+            config: serde_json::from_value(json!({
+                "project":"site", "instance":"prod", "method":"docker", "port":8088,
+                "source":"arivo-test:local","env":{"SECRET":"private-fixture"}
+            }))?,
+            runtime: Default::default(),
+        };
+        saved.runtime.targets = vec!["docker:shop".to_owned()];
+        saved.runtime.running = true;
+        let request = json!({"display_pending":true});
+        let refused = async |query| -> Result<()> {
+            let error = node.project_call("projects", query).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<crate::problem::Busy>(),
+                Some(&crate::problem::Busy::Project)
+            );
+            Ok(())
+        };
+        {
+            let _slot = node.jobs.acquire().await?;
+            node.sync_instances.store(true, Ordering::Release);
+            refused(json!({})).await?;
+            refused(request.clone()).await?;
+            node.db.save("instance:site:prod", &saved).await?;
+            let _write = node.tasks.begin(&saved.config, "owner", None);
+            refused(request.clone()).await?;
+            node.sync_instances.store(false, Ordering::Release);
+        }
+        exchange(
+            &listener,
+            &node,
+            Refresh::FULL,
+            vec![
+                (json!({"op":"system_units"}), json!({"data":[]})),
+                (
+                    json!({"op":"inventory","priority":["shop"]}),
+                    json!({"data":[
+                        {"name":"shop","container":"b".repeat(64),"state":"running"}
+                    ]}),
+                ),
+            ],
+        )
+        .await?;
+        let original = node.project_call("projects", json!({})).await?;
+        assert_eq!(original[0]["runtime"]["running"], true);
+        {
+            let _slot = node.jobs.acquire().await?;
+            let _sync = node.background_sync.lock().await;
+            let inventory = node.services.lock.lock().await;
+            node.sync_instances.store(true, Ordering::Release);
+            let mut pending = std::pin::pin!(node.project_call("projects", json!({})));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                    .await
+                    .is_err()
+            );
+            let mut restored = saved.clone();
+            restored.config.instance = "other".into();
+            node.db.save("instance:site:other", &restored).await?;
+            node.sync_instances.store(false, Ordering::Release);
+            drop(inventory);
+            let rows = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == "site:other")
+            );
+            node.db.delete("instance:site:other").await?;
+        }
+        {
+            let _slot = node.jobs.acquire().await?;
+            node.sync_instances.store(true, Ordering::Release);
+            // Partial index recovery and read-only previews must not make
+            // a saved list authoritative or usable for automated decisions.
+            {
+                let _sync = node.background_sync.lock().await;
+                let _preview =
+                    node.tasks
+                        .start("site:prod", Method::Docker, "owner", "preview", None);
+                refused(request.clone()).await?;
+            }
+            let _write = node.tasks.begin(&saved.config, "owner", None);
+            refused(json!({})).await?;
+            let display = node.project_call("projects", request.clone()).await?;
+            let row = &display[0];
+            assert_eq!(row["config_version"], original[0]["config_version"]);
+            assert_eq!(row["runtime"]["busy"], true);
+            assert_eq!(row["runtime"]["unknown"], true);
+            assert_eq!(row["runtime"]["running"], false);
+            assert!(!display.to_string().contains("private-fixture"));
+            assert!(node.sync_instances.load(Ordering::Acquire));
+            assert!(node.service("docker:shop").await?.running);
+            node.sync_instances.store(false, Ordering::Release);
+        }
+        {
+            let _slot = node.jobs.acquire().await?;
+            let write = node.tasks.start(
+                "site:prod",
+                Method::Docker,
+                "owner",
+                "dependency-apply",
+                None,
+            );
+            node.sync_instances.store(true, Ordering::Release);
+            let display = node.project_call("projects", request.clone()).await?;
+            assert_eq!(display[0]["runtime"]["busy"], true);
+            let sources = node.services.sources.write().await;
+            let mut pending = std::pin::pin!(node.project_call("projects", request));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                    .await
+                    .is_err()
+            );
+            node.sync_instances.store(false, Ordering::Release);
+            write.finish(true, "ok");
+            drop(sources);
+            let rows = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+            assert_eq!(rows, original);
+        }
+        assert_eq!(node.project_call("projects", json!({})).await?, original);
+        Ok(())
     }
 
     #[tokio::test]

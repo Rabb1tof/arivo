@@ -34,15 +34,18 @@ impl Tasks {
     pub fn begin(&self, cfg: &Config, actor: &'static str, request: Option<&str>) -> Running {
         self.start(&cfg.id(), cfg.method, actor, "deploy", request)
     }
-    pub fn busy(&self) -> anyhow::Error {
+    pub(crate) fn active_write(&self) -> Option<(String, &'static str)> {
         // A read-only check has its own slot. It can run during a deploy, but
         // is not the reason another write was blocked.
-        if let Some(active) = self
-            .list()
-            .iter()
+        self.list()
+            .into_iter()
             .find(|t| t.finished.is_none() && !matches!(t.operation, "preview" | "project-version"))
-        {
-            let key = match active.operation {
+            .map(|task| (task.target, task.operation))
+    }
+
+    pub fn busy(&self) -> anyhow::Error {
+        if let Some((target, operation)) = self.active_write() {
+            let key = match operation {
                 "bind-domains" => "server.task.bind",
                 "lifecycle" => "server.task.state",
                 "remove-instance" => "server.task.remove",
@@ -51,7 +54,7 @@ impl Tasks {
             };
             anyhow::anyhow!(crate::language::Text {
                 key,
-                args: serde_json::json!({"target":active.target})
+                args: serde_json::json!({"target":target})
             })
         } else {
             anyhow::anyhow!(crate::language::Msg("server.ops.finishing"))

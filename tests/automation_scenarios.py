@@ -1233,6 +1233,15 @@ class Controlled(PanelCase):
                 self.assertEqual(pending["warning_presentation"]["key"], "server.services.busy")
                 for source in ("docker", "systemd"):
                     self.assertFalse(pending["sources"][source]["complete"])
+                during = self.owner.node("projects")[0]
+                self.assertEqual(during["id"], current["id"])
+                self.assertEqual(during["config_version"], current["config_version"])
+                self.assertTrue(during["runtime"]["busy"])
+                self.assertTrue(during["runtime"]["unknown"])
+                self.assertFalse(during["runtime"]["running"])
+                self.assertNotIn("env", during)
+                self.assertNotIn("compose_yaml", during)
+                self.assertNotIn("not-in-reports", json.dumps(during))
                 observed = "running"
                 sent.append(msg["publish"])
                 item["config"].update(publish=msg["publish"], direct_public=msg["direct_public"])
@@ -1250,6 +1259,7 @@ class Controlled(PanelCase):
             current=self.owner.node("projects")[0]
             self.assertTrue(changed["runtime"]["running"])
             self.assertTrue(current["runtime"]["running"])
+            self.assertNotIn("busy", current["runtime"])
             inventory = self.owner.node("services")
             self.assertGreater(inventory["version"], 0)
             self.assertTrue(inventory["sources"]["docker"]["complete"])

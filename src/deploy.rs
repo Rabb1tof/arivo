@@ -1138,12 +1138,51 @@ impl Node {
 
     pub async fn project_call(&self, op: &str, data: Value) -> Result<Value> {
         if op == "projects" {
-            let mut list = self.deployments().await?;
+            self.sync_if_idle(None).await?;
+            // A concurrent index recovery can be between two manifest
+            // writes. Do not retain that intermediate list across the wait.
+            let mut saved: Option<Vec<Deployment>> = if self.sync_instances.load(Ordering::Acquire)
+            {
+                None
+            } else {
+                Some(self.db.list("instance:").await?)
+            };
             // The updater holds the executor lock during the first discovery.
             // An uninitialized inventory does not mean every service stopped.
-            if !list.is_empty() && self.broker.enabled() {
-                self.refresh_if_needed().await?;
+            let mut writing = None;
+            if saved.as_ref().is_none_or(|list| !list.is_empty())
+                && self.broker.enabled()
+                && let Err(error) = self.refresh_if_needed().await
+            {
+                // A write holds the slot after synchronizing the index. A
+                // bare Busy during startup or interrupted recovery does not
+                // prove that the saved list is complete.
+                if data["display_pending"] != true || self.paused_inventory(&error).await.is_none()
+                {
+                    return Err(error);
+                }
+                saved = None;
+                let writer = self.tasks.active_write();
+                if !self.sync_instances.load(Ordering::Acquire) {
+                    // The write finished while we checked the previous
+                    // snapshot. Recheck once, without replaying a mutation.
+                    self.refresh_if_needed().await?;
+                } else if let Some((
+                    target,
+                    "deploy" | "lifecycle" | "bind-domains" | "remove-instance"
+                    | "dependency-apply",
+                )) = writer
+                {
+                    writing = Some(target);
+                } else {
+                    return Err(error);
+                }
             }
+            let mut list = match saved {
+                Some(list) => list,
+                None => self.db.list("instance:").await?,
+            };
+            let invalidated = self.services.needs_refresh();
             let services = self.services.all.read().await;
             let sources = self.services.sources.read().await;
             let mut unknown = std::collections::BTreeSet::new();
@@ -1162,7 +1201,14 @@ impl Node {
                 list.iter()
                     .map(|d| {
                         let mut data = d.public_config(&address);
-                        if unknown.contains(&d.config.id()) {
+                        if writing
+                            .as_ref()
+                            .is_some_and(|target| invalidated || *target == d.config.id())
+                        {
+                            data["runtime"]["busy"] = json!(true);
+                            data["runtime"]["unknown"] = json!(true);
+                            data["runtime"]["running"] = json!(false);
+                        } else if unknown.contains(&d.config.id()) {
                             data["runtime"]["unknown"] = json!(true);
                         }
                         data

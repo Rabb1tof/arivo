@@ -933,6 +933,11 @@ async fn call(
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
     }
+    // Only the owner's interactive list can display saved configuration
+    // during a write. Internal inventory and grant checks need current data.
+    if action == "projects" {
+        data = json!({"display_pending":true});
+    }
     if matches!(action.as_str(), "template-plan" | "template-apply")
         && data.get("review_expires").is_some()
     {
