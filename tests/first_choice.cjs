@@ -28,7 +28,15 @@ module.exports = async function firstChoice(page) {
         await page.locator('.hero').waitFor();
         await page.setViewportSize({ width: 360, height: 800 });
       }
+      const shortcuts = page.locator('.quick-actions > summary', { hasText: 'Быстрые действия' });
+      await shortcuts.waitFor();
+      const entry = await shortcuts.boundingBox();
+      assert(entry?.y >= 0 && entry.y + entry.height <= page.viewportSize().height);
       const choice = page.getByRole('button', { name: pattern });
+      assert.equal(await choice.count(), 0, 'No duplicate actions outside the closed disclosure');
+      if (!attempts.length) await shortcuts.press('Enter');
+      else await shortcuts.click();
+      await choice.waitFor();
       assert.equal(await choice.count(), 1);
       const label = await choice.innerText();
       const bounds = await choice.boundingBox();
@@ -45,7 +53,9 @@ module.exports = async function firstChoice(page) {
       'SSH-ключ пользователя Linux',
       'Ключ репозитория Git',
     ]);
-    console.log('ok  first visible choice by accessible label, incorrect transitions 0/3');
+    console.log(
+      'ok  first login through Quick actions by accessible label, incorrect transitions 0/3',
+    );
   } finally {
     page.off('request', onRequest);
     await page.setViewportSize(original);
